@@ -13925,6 +13925,50 @@ func TestJWTRefreshAccountAccounting(t *testing.T) {
 	}
 }
 
+func TestJWTRefreshDuringAccountUpdate(t *testing.T) {
+	signer, signerID := createKey(t)
+	_, missing := createKey(t)
+	resolver := &gatedFetchAccResolver{
+		AccountResolver: &MemAccResolver{}, acc: missing, gated: true, blocked: make(chan struct{}, 1),
+	}
+	f := newJWTRefreshFixtureWithOptions(t, func(ac *jwt.AccountClaims) {
+		ac.SigningKeys.Add(signerID)
+	}, func(opts *Options) {
+		opts.AccountResolver = resolver
+	})
+	initial := *f
+	initial.accountKey = signer
+	c := initial.connect(f.claims(func(uc *jwt.UserClaims) { uc.IssuerAccount = f.accountID }))
+	c.requireNoErrors(c.command("SUB events original\r\n"))
+	acc, err := f.server.LookupAccount(f.accountID)
+	require_NoError(t, err)
+
+	// Pause after removing the signer, before enforcing the new limits and evicting its users.
+	ac := jwt.NewAccountClaims(f.accountID)
+	ac.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "missing.>", Account: missing})
+	ac.Limits.Subs = 1
+	updated, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- f.server.updateAccountWithClaimJWT(acc, updated) }()
+	require_ChanRead(t, resolver.blocked, 2*time.Second)
+	func() {
+		defer resolver.release(0)
+		_, active := acc.hasIssuer(signerID)
+		require_False(t, active)
+		frames := c.command(encodeJWTRefreshOptions(t, f, c, f.claims(nil), ClientProtoInfo))
+		c.requireNoErrors(frames)
+		require_JWTRefreshInfo(t, c, frames)
+		require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("events", "during")), "original", "during")
+	}()
+	require_NoError(t, require_ChanRead(t, done, 2*time.Second))
+
+	frames := c.command("SUB extra another\r\n")
+	require_Equal(t, len(frames), 1)
+	require_Contains(t, frames[0].error, "maximum subscriptions exceeded")
+	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("events", "after")), "original", "after")
+}
+
 func TestJWTRefreshAppliesLimits(t *testing.T) {
 	for _, name := range []string{"shrink", "expand", "account-ceiling", "server-ceiling"} {
 		t.Run(name, func(t *testing.T) {

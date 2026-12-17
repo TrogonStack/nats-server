@@ -5622,6 +5622,76 @@ func TestClientJWTRefreshRequiresProtocolOne(t *testing.T) {
 	}
 }
 
+func TestClientJWTRefreshRejectionPreservesAuthorization(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		want error
+	}{
+		{"subscription limit", ErrTooManySubs},
+		{"different account", ErrAuthentication},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := New(DefaultOptions())
+			acc := s.globalAccount()
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			initial := jwt.NewUserClaims("original")
+			initial.Limits.Subs, initial.Limits.Payload = 3, 256
+			initial.Sub.Deny.Add("events.private")
+			initial.Pub.Allow.Add("publish.old")
+			initial.Resp = &jwt.ResponsePermission{MaxMsgs: 1, Expires: time.Minute}
+			user := buildInternalNkeyUser(initial, nil, acc)
+			expires := time.Now().Add(time.Hour)
+			c := &client{kind: CLIENT, srv: s, nc: conn, acc: acc, user: user, pubKey: user.Nkey, expires: expires}
+			c.initClient()
+			c.opts.JWT = "original"
+			c.setPermissions(user.Permissions)
+			c.setAccountLimits()
+			c.replies["reply.pending"] = &resp{t: time.Now()}
+			subs := make(map[string]*subscription)
+			for _, subject := range []string{"events.*", "orders", "updates"} {
+				sub, err := c.processSub([]byte(subject), nil, []byte(subject), nil, true)
+				require_NoError(t, err)
+				subs[subject] = sub
+			}
+			perms, filter, interest := c.perms, c.mperms, acc.sl.Count()
+			require_NotNil(t, filter)
+
+			candidate := jwt.NewUserClaims("replacement")
+			candidate.Pub.Allow.Add("publish.new")
+			candidate.Sub.Deny.Add("orders")
+			candidate.Limits.Payload = 32
+			target := acc
+			if test.want == ErrTooManySubs {
+				candidate.Limits.Subs = 1
+			} else {
+				target = NewAccount("other")
+			}
+			next := buildInternalNkeyUser(candidate, nil, target)
+			err := c.applyJWTRefresh(next, &ClientOpts{JWT: "replacement"}, candidate, 0)
+			require_Error(t, err, test.want)
+			require_False(t, c.isClosed())
+			require_True(t, c.acc == acc && c.user == user && c.pubKey == initial.Subject)
+			require_True(t, c.opts.JWT == "original")
+			require_True(t, c.perms == perms && c.mperms == filter)
+			require_True(t, c.checkDenySub("events.private", ""))
+			require_True(t, c.pubAllowed("publish.old"))
+			require_False(t, c.pubAllowed("publish.new"))
+			require_True(t, c.pubAllowed("reply.pending"))
+			require_Equal(t, c.msubs, int32(3))
+			require_Equal(t, c.mpay, int32(256))
+			require_Equal(t, c.expires, expires)
+			require_Equal(t, acc.sl.Count(), interest)
+			require_Len(t, len(c.subs), len(subs))
+			for sid, sub := range subs {
+				require_True(t, c.subs[sid] == sub)
+				require_False(t, sub.isClosed())
+			}
+		})
+	}
+}
+
 func TestClientJWTRefreshRejectsStalledSubscriptionDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := New(DefaultOptions())
