@@ -717,6 +717,7 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 		// sets this flag only after successfully authorizing the client.
 		c.mu.Lock()
 		c.flags.clear(authCallout)
+		c.clearCalloutBinding()
 		c.mu.Unlock()
 	}
 

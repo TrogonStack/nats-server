@@ -284,6 +284,7 @@ type client struct {
 	ncsUser    atomic.Value
 	out        outbound
 	user       *NkeyUser
+	reauth     *calloutBinding
 	host       string
 	port       uint16
 	subs       map[string]*subscription
@@ -1115,8 +1116,33 @@ func (c *client) RegisterNkeyUser(user *NkeyUser) error {
 
 // applyJWTRefresh replaces the user's authorization without leaving the account.
 func (c *client) applyJWTRefresh(user *NkeyUser, opts *ClientOpts, claims *jwt.UserClaims, validFor time.Duration) error {
+	return c.applyAuthorization(user, nil, false, func() error {
+		c.pubKey, c.tags, c.nameTag = claims.Subject, claims.Tags, claims.Name
+		c.opts.JWT, c.opts.Sig, c.opts.ProxySig = opts.JWT, opts.Sig, opts.ProxySig
+		c.opts.Nkey, c.opts.Username, c.opts.Password, c.opts.Token = _EMPTY_, _EMPTY_, _EMPTY_, _EMPTY_
+		c.ncsUser.Store(c.getAuthUserLabel())
+		c.setExpirationLocked(claims.Claims(), validFor)
+		return nil
+	})
+}
+
+// Install a same-account grant. Commit runs with the client locked, after
+// checking the subscriptions that would survive the change.
+func (c *client) applyAuthorization(user *NkeyUser, binding *calloutBinding, denyCallout bool, commit func() error) error {
 	c.mu.Lock()
-	if c.isClosed() {
+	// SUB and UNSUB update shadows and remote interest outside the lock.
+	for binding != nil && c.reauth == binding && binding.changingSubs {
+		binding.ready = make(chan struct{})
+		ready := binding.ready
+		c.mu.Unlock()
+		select {
+		case <-ready:
+		case <-binding.pending:
+			return ErrConnectionClosed
+		}
+		c.mu.Lock()
+	}
+	if c.isClosed() || (binding != nil && c.reauth != binding) {
 		c.mu.Unlock()
 		return ErrConnectionClosed
 	}
@@ -1130,6 +1156,9 @@ func (c *client) applyJWTRefresh(user *NkeyUser, opts *ClientOpts, claims *jwt.U
 	// limit applies only to subscriptions that would survive the refresh.
 	next := client{kind: CLIENT, srv: c.srv, acc: acc, user: user}
 	next.setPermissions(user.Permissions)
+	if denyCallout {
+		next.denyAuthCalloutSubjects(false)
+	}
 	next.setAccountLimits()
 	var removed []*subscription
 	for _, sub := range c.subs {
@@ -1142,16 +1171,15 @@ func (c *client) applyJWTRefresh(user *NkeyUser, opts *ClientOpts, claims *jwt.U
 		return ErrTooManySubs
 	}
 
+	if err := commit(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
 	c.user = user
-	c.pubKey, c.tags, c.nameTag = claims.Subject, claims.Tags, claims.Name
-	c.opts.JWT, c.opts.Sig, c.opts.ProxySig = opts.JWT, opts.Sig, opts.ProxySig
-	c.opts.Nkey, c.opts.Username, c.opts.Password, c.opts.Token = _EMPTY_, _EMPTY_, _EMPTY_, _EMPTY_
-	c.ncsUser.Store(c.getAuthUserLabel())
 	c.perms, c.mperms, c.darray = next.perms, next.mperms, next.darray
 	c.replies, c.repliesSincePrune = next.replies, 0
 	atomic.StoreInt32(&c.mpay, next.mpay)
 	c.msubs = next.msubs
-	c.setExpirationLocked(claims.Claims(), validFor)
 
 	// Producers may still hold cached matches, including imported subjects.
 	// Mark them closed before releasing the delivery lock.
@@ -2218,6 +2246,7 @@ func (c *client) markConnAsClosed(reason ClosedState) {
 		return
 	}
 	c.flags.set(connMarkedClosed)
+	c.clearCalloutBinding()
 	// For a websocket client, unless we are told not to flush, enqueue
 	// a websocket CloseMessage based on the reason.
 	if !skipFlush && c.isWebsocket() && !c.ws.closeSent {
@@ -2471,6 +2500,7 @@ func (c *client) processConnect(arg []byte) error {
 	}
 	c.last = time.Now().UTC()
 	firstConnect := !c.flags.isSet(connectReceived)
+	c.clearCalloutBinding()
 	if !firstConnect && c.kind == CLIENT {
 		// A refresh must supply its own credentials. Legacy CONNECTs still
 		// overlay the previous options below.
@@ -3359,6 +3389,10 @@ func (c *client) processSubEx(subject, queue, bsid []byte, cb msgHandler, noForw
 	// Subscribe here.
 	es := c.subs[sid]
 	if es == nil {
+		if b := c.reauth; b != nil {
+			b.changingSubs = true
+			defer c.finishCalloutSubChange(b)
+		}
 		c.subs[sid] = sub
 		if acc != nil && acc.sl != nil {
 			err = acc.sl.Insert(sub)
@@ -3804,6 +3838,10 @@ func (c *client) processUnsub(arg []byte) error {
 			// Clear it here to override
 			sub.max = 0
 			unsub = true
+			if b := c.reauth; b != nil {
+				b.changingSubs = true
+				defer c.finishCalloutSubChange(b)
+			}
 		}
 		updateGWs = srv.gateway.enabled
 	}
