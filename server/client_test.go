@@ -33,6 +33,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klauspost/compress/s2"
@@ -5586,24 +5587,9 @@ func TestClientJWTRefreshPublishesUpdatedInfoBeforePong(t *testing.T) {
 		candidate := f.claims(func(claims *jwt.UserClaims) { claims.Limits.Payload = limit })
 		frames := c.command(encodeJWTRefreshOptions(t, f, c, candidate, ClientProtoInfo))
 		c.requireNoErrors(frames)
-		infos := 0
-		for _, frame := range frames {
-			if frame.op != "INFO" {
-				continue
-			}
-			var info Info
-			require_NoError(t, json.Unmarshal(frame.payload, &info))
-			require_Equal(t, info.MaxPayload, int32(limit))
-			require_Equal(t, info.CID, c.info.CID)
-			require_Equal(t, info.RemoteAccount, f.accountID)
-			require_True(t, info.ConnectInfo)
-			require_True(t, info.JWTRefresh)
-			require_True(t, info.ID != "" && info.Version != "")
-			infos++
-		}
-		if infos != 1 {
-			t.Fatalf("expected one updated INFO before refresh PONG, got %d", infos)
-		}
+		info := require_JWTRefreshInfo(t, c, frames)
+		require_Equal(t, info.MaxPayload, int32(limit))
+		require_True(t, info.ID != "" && info.Version != "")
 	}
 	after := c.connectionInfo()
 	require_Equal(t, after.Cid, before.Cid)
@@ -5613,12 +5599,105 @@ func TestClientJWTRefreshPublishesUpdatedInfoBeforePong(t *testing.T) {
 func TestClientJWTRefreshProtocolZeroDoesNotReceiveUpdatedInfo(t *testing.T) {
 	f := newJWTRefreshFixture(t, nil)
 	c := connectJWTRefreshProtocol(t, f, f.claims(nil), ClientProtoZero)
-	frames := c.command(encodeJWTRefreshOptions(t, f, c, f.claims(nil), ClientProtoZero))
+	frames := c.command(jwtRefreshTransportProtocol(t, c, f.claims(nil), nil))
 	c.requireNoErrors(frames)
 	for _, frame := range frames {
 		if frame.op == "INFO" {
-			t.Fatal("protocol-zero refresh received unsolicited INFO")
+			t.Fatal("protocol-zero repeated CONNECT received unsolicited INFO")
 		}
+	}
+}
+
+func TestClientJWTRefreshRequiresProtocolOne(t *testing.T) {
+	for _, test := range []struct{ initial, refresh int }{
+		{ClientProtoZero, ClientProtoInfo},
+		{ClientProtoInfo, ClientProtoZero},
+	} {
+		t.Run(fmt.Sprintf("%dTo%d", test.initial, test.refresh), func(t *testing.T) {
+			f := newJWTRefreshFixture(t, nil)
+			c := connectJWTRefreshProtocol(t, f, f.claims(nil), test.initial)
+			refresh := encodeJWTRefreshOptions(t, f, c, f.claims(nil), test.refresh)
+			require_JWTRefreshClosed(t, c, refresh, "Authorization Violation")
+		})
+	}
+}
+
+func TestClientJWTRefreshRejectsStalledSubscriptionDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := New(DefaultOptions())
+		acc := s.globalAccount()
+		conn, peer := net.Pipe()
+		defer conn.Close()
+		defer peer.Close()
+		target := &client{kind: CLIENT, srv: s, nc: conn, acc: acc, msubs: jwt.NoLimit}
+		target.initClient()
+		exact, err := target.processSub([]byte("events.private"), nil, []byte("exact"), nil, false)
+		require_NoError(t, err)
+		wildcard, err := target.processSub([]byte("events.*"), nil, []byte("wildcard"), nil, false)
+		require_NoError(t, err)
+
+		stall := make(chan struct{})
+		target.out.stc = stall
+		results := make(chan bool, 2)
+		for _, sub := range []*subscription{exact, wildcard} {
+			go func() {
+				producer := &client{kind: CLIENT, srv: s, pcd: make(map[*client]struct{})}
+				results <- producer.deliverMsg(false, sub, acc, []byte("events.private"), nil, nil, []byte("stale\r\n"), false, checkSubClose)
+			}()
+		}
+		synctest.Wait()
+		require_Equal(t, atomic.LoadInt64(&target.stalls), int64(2))
+		target.out.stc = nil
+		user := &NkeyUser{Account: acc, Permissions: &Permissions{
+			Subscribe: &SubjectPermission{Deny: []string{"events.private"}},
+		}}
+		require_NoError(t, target.applyJWTRefresh(user, &ClientOpts{}, &jwt.UserClaims{}, 0))
+		require_True(t, exact.isClosed())
+		require_False(t, wildcard.isClosed())
+		close(stall)
+		require_False(t, <-results)
+		require_False(t, <-results)
+	})
+}
+
+func TestClientJWTRefreshConcurrentDelivery(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	c := f.connect(f.claims(nil))
+	c.requireNoErrors(c.command("SUB events stable\r\n"))
+	pub := f.observer()
+	const count = 128
+	for round := 0; round < 8; round++ {
+		protocol := encodeJWTRefreshOptions(t, f, c, f.claims(nil), ClientProtoInfo)
+		c.write(protocol[:3])
+		done := make(chan error, 1)
+		go func() {
+			for i := 0; i < count; i++ {
+				msg := nats.NewMsg("events")
+				msg.Header.Set("Round", fmt.Sprint(round))
+				msg.Data = []byte(fmt.Sprintf("%d-%d", round, i))
+				if err := pub.PublishMsg(msg); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- pub.FlushTimeout(time.Second)
+		}()
+		frames := c.command(protocol[3:])
+		require_JWTRefreshInfo(t, c, frames)
+		require_NoError(t, <-done)
+		frames = append(frames, c.command("")...)
+		c.requireNoErrors(frames)
+		received := 0
+		for _, frame := range frames {
+			if frame.op == "INFO" {
+				continue
+			}
+			require_Equal(t, frame.op, "MSG")
+			require_Equal(t, frame.sid, "stable")
+			require_Equal(t, string(frame.payload), fmt.Sprintf("%d-%d", round, received))
+			received++
+		}
+		require_Equal(t, received, count)
 	}
 }
 
@@ -5629,106 +5708,7 @@ type jwtRefreshPublicationRound struct {
 	result chan error
 }
 
-func TestClientJWTRefreshRejectsStalledSubscriptionDelivery(t *testing.T) {
-	f := newJWTRefreshFixture(t, nil)
-	c := f.connect(f.claims(nil))
-	target := c.serverClient()
-	observedOverlap := false
-	for attempt := 0; attempt < 32 && !observedOverlap; attempt++ {
-		oldSID := fmt.Sprintf("old-%d", attempt)
-		c.requireNoErrors(c.command("SUB events " + oldSID + "\r\n"))
-		candidate := f.claims(func(claims *jwt.UserClaims) { claims.Name = fmt.Sprintf("stall-%d", attempt) })
-		protocol := encodeJWTRefreshOptions(t, f, c, candidate, ClientProtoZero)
-		stall := make(chan struct{})
-		target.mu.Lock()
-		previous, account := target.subs[oldSID], target.acc
-		wasOpen := previous != nil && !previous.isClosed() && !target.isClosed()
-		target.out.stc = stall
-		target.mu.Unlock()
-		require_True(t, wasOpen)
-		producer := &client{kind: CLIENT, srv: f.server, pcd: make(map[*client]struct{})}
-		result := make(chan bool, 1)
-		done := make(chan struct{})
-		stalls := atomic.LoadInt64(&target.stalls)
-		go func() {
-			defer close(done)
-			result <- producer.deliverMsg(false, previous, account, []byte("events"), nil, []byte("MSG events "+oldSID+" 5\r\n"), []byte("stale\r\n"), false, true)
-			producer.flushClients(0)
-		}()
-		ownsStall := false
-		var releaseOnce sync.Once
-		release := func() {
-			releaseOnce.Do(func() {
-				target.mu.Lock()
-				if target.out.stc == stall {
-					target.out.stc = nil
-					ownsStall = true
-				}
-				target.mu.Unlock()
-				if ownsStall {
-					close(stall)
-				}
-			})
-		}
-		join := func() {
-			release()
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-				t.Error("stalled delivery worker did not stop")
-			}
-		}
-		t.Cleanup(join)
-		deadline := time.Now().Add(time.Second)
-		for atomic.LoadInt64(&target.stalls) == stalls && time.Now().Before(deadline) {
-			runtime.Gosched()
-		}
-		require_True(t, atomic.LoadInt64(&target.stalls) > stalls)
-		target.mu.Lock()
-		if target.out.stc == stall {
-			target.out.stc = nil
-			ownsStall = true
-		}
-		target.mu.Unlock()
-		c.requireNoErrors(c.command(protocol))
-		require_True(t, previous.isClosed())
-		var delivered bool
-		select {
-		case delivered = <-result:
-			// Rejection proves reset interrupted the wait even if the PONG is read later.
-			observedOverlap = !delivered
-		default:
-			observedOverlap = true
-			release()
-			select {
-			case delivered = <-result:
-			case <-time.After(2 * time.Second):
-				t.Fatal("stalled delivery did not finish after refresh")
-			}
-		}
-		join()
-		if observedOverlap && delivered {
-			t.Error("delivery accepted a subscription reset during its stall")
-		}
-		newSID := fmt.Sprintf("new-%d", attempt)
-		frames := c.command("SUB events " + newSID + "\r\n" + jwtRefreshPublish("events", "marker"))
-		c.requireNoErrors(frames)
-		require_JWTRefreshMessage(t, frames, newSID, "marker")
-		for _, frame := range frames {
-			if frame.op == "MSG" && frame.sid == oldSID {
-				t.Error("stalled old SID delivered after refresh confirmation")
-			}
-		}
-		if t.Failed() {
-			return
-		}
-	}
-	if !observedOverlap {
-		t.Fatal("harness did not observe reset interrupting stalled delivery")
-	}
-}
-
-func TestClientJWTRefreshConcurrentDeliveryReset(t *testing.T) {
+func TestClientJWTRefreshLegacyConcurrentDeliveryReset(t *testing.T) {
 	f := newJWTRefreshFixture(t, nil)
 	claims := func(index int) *jwt.UserClaims {
 		return f.claims(func(claims *jwt.UserClaims) {
@@ -5809,7 +5789,9 @@ func TestClientJWTRefreshConcurrentDeliveryReset(t *testing.T) {
 		c.requireNoErrors(c.command("SUB race.old " + oldSID + "\r\n"))
 		require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("race.old", "baseline")), oldSID, "baseline")
 		headerAware := index%2 != 0
-		protocol := jwtRefreshTransportProtocol(t, c, claims(index), func(opts *ClientOpts) { opts.Headers = headerAware })
+		protocol := jwtRefreshTransportProtocol(t, c, claims(index), func(opts *ClientOpts) {
+			opts.Protocol, opts.Headers = ClientProtoInfo, headerAware
+		})
 		var options ClientOpts
 		require_NoError(t, json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(protocol, "CONNECT "))), &options))
 		encoded, err := json.Marshal(struct {
@@ -5879,15 +5861,18 @@ func TestClientJWTRefreshRejectsStaleSubscriptionDelivery(t *testing.T) {
 	account := target.acc
 	target.mu.Unlock()
 	require_True(t, previous != nil)
-	c.refresh(f.claims(nil))
+	c.refreshRemoving(f.claims(func(claims *jwt.UserClaims) {
+		claims.Sub.Deny.Add("events")
+	}), "events")
 	require_True(t, previous.isClosed())
-	require_False(t, target.deliverMsg(false, previous, account, []byte("events"), nil, []byte("MSG events old 5\r\n"), []byte("stale\r\n"), false, true))
+	require_False(t, target.deliverMsg(false, previous, account, []byte("events"), nil, []byte("MSG events old 5\r\n"), []byte("stale\r\n"), false, checkSubClose))
+	c.refresh(f.claims(nil))
 	c.requireNoErrors(c.command("SUB events new\r\n"))
 	frames := c.command(jwtRefreshPublish("events", "marker"))
 	require_JWTRefreshMessage(t, frames, "new", "marker")
 	for _, frame := range frames {
 		if frame.op == "MSG" && frame.sid == "old" {
-			t.Fatal("reset subscription delivered after refresh confirmation")
+			t.Fatal("revoked subscription delivered after refresh confirmation")
 		}
 	}
 }
@@ -5899,8 +5884,8 @@ func TestClientJWTRefreshTransportPermissionsAndFraming(t *testing.T) {
 			c := jwtRefreshTransportConnect(t, f, transport)
 			claims := func(subject string) *jwt.UserClaims {
 				return f.claims(func(claims *jwt.UserClaims) {
-					claims.Pub.Allow.Add(subject)
-					claims.Sub.Allow.Add(subject)
+					claims.Pub.Allow.Add(subject, "chat.shared")
+					claims.Sub.Allow.Add(subject, "chat.shared")
 					if strings.Contains(transport, "WebSocket") {
 						claims.AllowedConnectionTypes.Add(jwt.ConnectionTypeWebsocket)
 					} else {
@@ -5908,16 +5893,22 @@ func TestClientJWTRefreshTransportPermissionsAndFraming(t *testing.T) {
 					}
 				})
 			}
-			c.requireNoErrors(c.command(jwtRefreshTransportProtocol(t, c, claims("chat.alpha.>"), nil)))
+			require_True(t, c.info.JWTRefresh)
+			c.requireNoErrors(c.command(jwtRefreshTransportProtocol(t, c, claims("chat.alpha.>"), func(opts *ClientOpts) {
+				opts.Protocol = ClientProtoInfo
+			})))
 			before := c.connectionInfo()
-			c.requireNoErrors(c.command("SUB chat.alpha.event old\r\n"))
+			c.requireNoErrors(c.command("SUB chat.alpha.event old\r\nSUB chat.shared kept\r\n"))
 			require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("chat.alpha.event", "before")), "old", "before")
-			frames := jwtRefreshFragmentedCommand(t, c, jwtRefreshTransportProtocol(t, c, claims("chat.beta.>"), nil))
-			c.requireNoErrors(frames)
+			frames := jwtRefreshFragmentedCommand(t, c, encodeJWTRefreshOptions(t, f, c, claims("chat.beta.>"), ClientProtoInfo))
+			require_Equal(t, len(frames), 2)
+			require_JWTRefreshPermissionError(t, frames[:1], "Subscription", "chat.alpha.event")
+			require_JWTRefreshInfo(t, c, frames[1:])
 			after := c.connectionInfo()
 			require_Equal(t, after.Cid, before.Cid)
 			require_Equal(t, after.Start, before.Start)
-			require_Equal(t, after.NumSubs, uint32(0))
+			require_Equal(t, after.NumSubs, uint32(1))
+			require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("chat.shared", "kept")), "kept", "kept")
 			c.requireNoErrors(c.command("SUB chat.beta.event new\r\n"))
 			require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("chat.beta.event", "after")), "new", "after")
 			require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("chat.alpha.event", "denied")), "Publish", "chat.alpha.event")
@@ -5929,33 +5920,36 @@ func TestClientJWTRefreshTransportPermissionsAndFraming(t *testing.T) {
 					claims.AllowedConnectionTypes.Add(jwt.ConnectionTypeWebsocket)
 				}
 			})
-			require_JWTRefreshClosed(t, c, jwtRefreshTransportProtocol(t, c, rejected, nil), "Authorization Violation")
+			require_JWTRefreshClosed(t, c, encodeJWTRefreshOptions(t, f, c, rejected, ClientProtoInfo), "Authorization Violation")
 		})
 	}
 }
 
 func TestClientJWTRefreshProtocolOptions(t *testing.T) {
 	f := newJWTRefreshFixture(t, nil)
-	c := connectJWTRefreshProtocol(t, f, f.claims(nil), ClientProtoInfo)
+	c := jwtRefreshTransportConnect(t, f, "TCP")
 	options := func(opts *ClientOpts) {
 		opts.Echo, opts.Headers, opts.NoResponders = false, true, true
 		opts.Protocol, opts.Name, opts.Lang, opts.Version = ClientProtoInfo, "refresh-client", "go", "test"
 	}
 	c.requireNoErrors(c.command(jwtRefreshTransportProtocol(t, c, f.claims(nil), options)))
 	before := c.connectionInfo()
-	c.requireNoErrors(jwtRefreshFragmentedCommand(t, c, jwtRefreshTransportProtocol(t, c, f.claims(func(claims *jwt.UserClaims) { claims.Name = "replacement" }), options)))
+	c.requireNoErrors(c.command("SUB options.event echo\r\nSUB _INBOX.options reply\r\n"))
+	replacement := f.claims(func(claims *jwt.UserClaims) { claims.Name = "replacement" })
+	frames := jwtRefreshFragmentedCommand(t, c, encodeJWTRefreshOptions(t, f, c, replacement, ClientProtoInfo))
+	c.requireNoErrors(frames)
+	require_JWTRefreshInfo(t, c, frames)
 	after := c.connectionInfo()
 	require_Equal(t, after.Cid, before.Cid)
 	require_Equal(t, after.Start, before.Start)
 	require_Equal(t, after.Name, "refresh-client")
 	require_Equal(t, after.Lang, "go")
 	require_Equal(t, after.Version, "test")
-	c.requireNoErrors(c.command("SUB options.event echo\r\nSUB _INBOX.options reply\r\n"))
-	frames := c.command(jwtRefreshPublish("options.event", "suppressed") + "PUB missing.responder _INBOX.options 0\r\n\r\n")
+	frames = c.command(jwtRefreshPublish("options.event", "suppressed") + "PUB missing.responder _INBOX.options 0\r\n\r\n")
 	c.requireNoErrors(frames)
 	seenStatus := false
 	for _, frame := range frames {
-		if frame.op == "MSG" && frame.sid == "echo" {
+		if frame.sid == "echo" {
 			t.Fatal("echo=false was lost after refresh")
 		}
 		if frame.op == "HMSG" && frame.sid == "reply" && strings.Contains(string(frame.headers), "NATS/1.0 503") {
@@ -5980,10 +5974,12 @@ func TestClientJWTRefreshRejectsOversizedConnect(t *testing.T) {
 		t.Run(transport, func(t *testing.T) {
 			f := jwtRefreshTransportFixture(t, transport)
 			c := jwtRefreshTransportConnect(t, f, transport)
-			c.requireNoErrors(c.command(jwtRefreshTransportProtocol(t, c, f.claims(nil), nil)))
+			c.requireNoErrors(c.command(jwtRefreshTransportProtocol(t, c, f.claims(nil), func(opts *ClientOpts) {
+				opts.Protocol = ClientProtoInfo
+			})))
 			c.requireNoErrors(c.command("SUB before.limit active\r\n"))
-			limit := int(f.server.getOpts().MaxControlLine)
-			oversized := "CONNECT {\"name\":\"" + strings.Repeat("x", limit+1) + "\"}\r\n"
+			limit := int(atomic.LoadInt32(&c.serverClient().mccl))
+			oversized := "CONNECT {\"jwt_refresh\":true,\"name\":\"" + strings.Repeat("x", limit+1) + "\"}\r\n"
 			require_JWTRefreshClosed(t, c, oversized, "maximum control line exceeded")
 		})
 	}
@@ -5997,10 +5993,12 @@ func TestClientJWTRefreshTraceRedactsCredentials(t *testing.T) {
 			f.server.SetLogger(logger, false, true)
 			c := f.connect(f.claims(nil))
 			logger.Drain()
-			protocol := jwtRefreshTransportProtocol(t, c, f.claims(func(claims *jwt.UserClaims) {
+			protocol := encodeJWTRefreshOptions(t, f, c, f.claims(func(claims *jwt.UserClaims) {
 				claims.Name, claims.BearerToken = "refresh", bearer
-			}), nil)
-			c.requireNoErrors(c.command(protocol))
+			}), ClientProtoInfo)
+			frames := c.command(protocol)
+			c.requireNoErrors(frames)
+			require_JWTRefreshInfo(t, c, frames)
 			var options ClientOpts
 			require_NoError(t, json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(protocol, "CONNECT "))), &options))
 			logger.Lock()

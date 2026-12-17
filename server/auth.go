@@ -449,7 +449,7 @@ func (s *Server) isClientAuthorizedWithReload(c *client, isReload bool) bool {
 		return false
 	}
 
-	if opts.CustomClientAuthentication == nil && !s.processClientOrLeafAuthentication(c, opts, isReload) {
+	if opts.CustomClientAuthentication == nil && !s.processClientOrLeafAuthentication(c, opts, isReload, nil) {
 		return false
 	}
 
@@ -661,7 +661,29 @@ func processUserPermissionsTemplate(lim jwt.UserPermissionLimits, ujwt *jwt.User
 	return lim, nil
 }
 
-func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isReload bool) (authorized bool) {
+type jwtRefresh struct {
+	account *Account
+	opts    *ClientOpts
+	err     error
+}
+
+// A refresh validates a new user JWT without admitting a new connection.
+func (s *Server) refreshClientJWT(c *client, opts *ClientOpts) error {
+	serverOpts := s.getOpts()
+	c.mu.Lock()
+	acc, delegated := c.acc, c.flags.isSet(authCallout)
+	c.mu.Unlock()
+	if acc == nil || delegated || serverOpts.CustomClientAuthentication != nil || serverOpts.AuthCallout != nil {
+		return ErrAuthentication
+	}
+	refresh := jwtRefresh{account: acc, opts: opts}
+	if !s.processClientOrLeafAuthentication(c, serverOpts, false, &refresh) && refresh.err == nil {
+		return ErrAuthentication
+	}
+	return refresh.err
+}
+
+func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isReload bool, refresh *jwtRefresh) (authorized bool) {
 	var (
 		nkey *NkeyUser
 		ujwt string
@@ -687,16 +709,21 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 		return false
 	}
 
-	// Clear any previous callout authorization. processClientOrLeafCallout
-	// sets this flag only after successfully authorizing the client.
-	c.mu.Lock()
-	c.flags.clear(authCallout)
-	c.mu.Unlock()
+	clientOpts := &c.opts
+	if refresh != nil {
+		clientOpts = refresh.opts
+	} else {
+		// Clear any previous callout authorization. processClientOrLeafCallout
+		// sets this flag only after successfully authorizing the client.
+		c.mu.Lock()
+		c.flags.clear(authCallout)
+		c.mu.Unlock()
+	}
 
 	// Indicate if this connection came from a trusted proxy. Note that if
 	// trustedProxy could be false even if the connection is proxied, but it
 	// means that there was no trusted proxy configured.
-	trustedProxy, ok := s.proxyCheck(c, opts)
+	trustedProxy, ok := s.checkProxySignature(c, opts, clientOpts.ProxySig, refresh == nil)
 	if trustedProxy && !ok {
 		return setProxyAuthError(ErrAuthProxyNotTrusted)
 	}
@@ -704,8 +731,8 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 	var proxyRequired bool
 	// Check if we have auth callouts enabled at the server level or in the bound account.
 	defer func() {
-		// Not an auth failure, skip the auth error event and auth callout.
-		if regErr != nil {
+		// Refresh never delegates credentials or changes accounts.
+		if regErr != nil || refresh != nil {
 			return
 		}
 		authErr := c.getAuthError()
@@ -811,6 +838,10 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 
 	s.mu.Lock()
 	authRequired := s.info.AuthRequired
+	if refresh != nil && (!authRequired || s.trustedKeys == nil) {
+		s.mu.Unlock()
+		return false
+	}
 	if !authRequired {
 		// If no auth required for regular clients, then check if
 		// we have an override for MQTT or Websocket clients.
@@ -900,14 +931,14 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 		if ujwt == _EMPTY_ {
 			// Need to be sure that it's a NATS JWT, otherwise we will not correctly
 			// attempt the default sentinel below.
-			if parsed, err := jwt.ParseUnverified(c.opts.JWT); err == nil && parsed.Type() == jwt.UserClaim {
-				ujwt = c.opts.JWT
+			if parsed, err := jwt.ParseUnverified(clientOpts.JWT); err == nil && parsed.Type() == jwt.UserClaim {
+				ujwt = clientOpts.JWT
 			}
 		}
 		if ujwt == _EMPTY_ {
 			// Didn't fall through with a valid NATS JWT, so try the default sentinel
 			// if configured.
-			if opts.DefaultSentinel != _EMPTY_ {
+			if refresh == nil && opts.DefaultSentinel != _EMPTY_ {
 				c.opts.JWT = opts.DefaultSentinel
 				ujwt = c.opts.JWT
 			}
@@ -1034,6 +1065,9 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 		issuer := ut.Issuer()
 		if issAcc := ut.IssuerAccount(); issAcc != _EMPTY_ {
 			issuer = issAcc
+		}
+		if refresh != nil && issuer != refresh.account.Name {
+			return false
 		}
 		if pinnedAcounts != nil {
 			if _, ok := pinnedAcounts[issuer]; !ok {
@@ -1162,14 +1196,14 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 		// client can just go use the other protocol.
 		if !juc.BearerToken {
 			// Verify the signature against the nonce.
-			if c.opts.Sig == _EMPTY_ {
+			if clientOpts.Sig == _EMPTY_ {
 				c.Debugf("Signature missing")
 				return false
 			}
-			sig, err := base64.RawURLEncoding.DecodeString(c.opts.Sig)
+			sig, err := base64.RawURLEncoding.DecodeString(clientOpts.Sig)
 			if err != nil {
 				// Allow fallback to normal base64.
-				sig, err = base64.StdEncoding.DecodeString(c.opts.Sig)
+				sig, err = base64.StdEncoding.DecodeString(clientOpts.Sig)
 				if err != nil {
 					c.Debugf("Signature not valid base64")
 					return false
@@ -1209,13 +1243,23 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options, isR
 
 		nkey = buildInternalNkeyUser(juc, allowedConnTypes, acc)
 		nkey.jwtAlg = ut.Algorithm()
-		if err := c.RegisterNkeyUser(nkey); err != nil {
+		if refresh != nil {
+			if acc != refresh.account || acc.hasExternalAuth() || !acc.signersUnchangedSince(signerGen) {
+				return false
+			}
+			if refresh.err = c.applyJWTRefresh(nkey, refresh.opts, juc, validFor); refresh.err != nil {
+				return false
+			}
+		} else if err := c.RegisterNkeyUser(nkey); err != nil {
 			return false
 		}
 		// Recheck signer if active account signers changed while auth was in flight.
 		if !acc.signersUnchangedSince(signerGen) {
 			c.Debugf("Account signing keys changed while the user JWT was verified")
 			return false
+		}
+		if refresh != nil {
+			return true
 		}
 
 		// Warn about JetStream restrictions
@@ -1371,8 +1415,11 @@ func signAuthNonce(kp nkeys.KeyPair, nonce []byte, ctx string) ([]byte, error) {
 // the read lock to extract the list of proxy trusted keys. The signature
 // verification process will be done outside of the lock.
 func (s *Server) proxyCheck(c *client, opts *Options) (bool, bool) {
+	return s.checkProxySignature(c, opts, c.opts.ProxySig, true)
+}
+
+func (s *Server) checkProxySignature(c *client, opts *Options, psig string, register bool) (bool, bool) {
 	// If there is no signature or no configured trusted proxy, return false.
-	psig := c.opts.ProxySig
 	if psig == _EMPTY_ || opts.Proxies == nil || len(opts.Proxies.Trusted) == 0 {
 		return false, false
 	}
@@ -1393,6 +1440,12 @@ func (s *Server) proxyCheck(c *client, opts *Options) (bool, bool) {
 		// We stop at the first that is valid.
 		if err := verifyAuthNonce(kp, c.nonce, sig, nkeys.ContextProxyAuthNonceV1); err == nil {
 			pub, _ := kp.PublicKey()
+			if !register {
+				c.mu.Lock()
+				sameProxy := c.proxyKey == pub
+				c.mu.Unlock()
+				return true, sameProxy
+			}
 			// Need to hold both locks so the proxiedConns is only
 			// registered while the client isn't closed.
 			s.mu.Lock()

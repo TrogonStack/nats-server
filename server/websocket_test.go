@@ -5649,7 +5649,7 @@ func jwtRefreshFragmentedCommand(t *testing.T, c *jwtRefreshConnection, protocol
 	}
 }
 
-func TestWSJWTRefreshCookiePrecedence(t *testing.T) {
+func TestWSJWTRefreshLegacyCookiePrecedence(t *testing.T) {
 	f := jwtRefreshTransportFixture(t, "WebSocket")
 	claims := func(subject string) *jwt.UserClaims {
 		return f.claims(func(claims *jwt.UserClaims) {
@@ -5664,7 +5664,8 @@ func TestWSJWTRefreshCookiePrecedence(t *testing.T) {
 	signature, err := f.userKey.Sign([]byte(c.info.Nonce))
 	require_NoError(t, err)
 	proof := base64.RawURLEncoding.EncodeToString(signature)
-	c.requireNoErrors(c.command(jwtRefreshConnectProtocol("", proof)))
+	cookieConnect := fmt.Sprintf("CONNECT {\"jwt\":\"\",\"sig\":%q,\"verbose\":false,\"echo\":true}\r\n", proof)
+	c.requireNoErrors(c.command(cookieConnect))
 	c.requireNoErrors(c.command("SUB chat.alpha.event initial\r\n"))
 	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("chat.alpha.event", "cookie")), "initial", "cookie")
 	before := c.connectionInfo()
@@ -5675,11 +5676,27 @@ func TestWSJWTRefreshCookiePrecedence(t *testing.T) {
 	c.requireNoErrors(c.command(jwtRefreshTransportProtocol(t, c, claims("chat.alpha.>"), func(opts *ClientOpts) { opts.JWT = "" })))
 	c.requireNoErrors(c.command("SUB chat.beta.event inherited\r\n"))
 	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("chat.beta.event", "omitted")), "inherited", "omitted")
-	c.requireNoErrors(c.command(jwtRefreshConnectProtocol("", proof)))
+	c.requireNoErrors(c.command(cookieConnect))
 	c.requireNoErrors(c.command("SUB chat.alpha.event fallback\r\n"))
 	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("chat.alpha.event", "empty")), "fallback", "empty")
 	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("chat.beta.event", "denied")), "Publish", "chat.beta.event")
 	after := c.connectionInfo()
 	require_Equal(t, after.Cid, before.Cid)
 	require_Equal(t, after.Start, before.Start)
+}
+
+func TestWSJWTRefreshRequiresExplicitJWT(t *testing.T) {
+	f := jwtRefreshTransportFixture(t, "WebSocket")
+	cookie, err := f.claims(nil).Encode(f.accountKey)
+	require_NoError(t, err)
+	c := jwtRefreshTransportConnect(t, f, "WebSocket", cookie)
+	c.requireNoErrors(c.command(jwtRefreshTransportProtocol(t, c, f.claims(nil), func(opts *ClientOpts) {
+		opts.Protocol = ClientProtoInfo
+	})))
+	c.requireNoErrors(c.command("SUB before.refresh active\r\n"))
+	refresh := jwtRefreshTransportProtocol(t, c, f.claims(nil), func(opts *ClientOpts) {
+		opts.Protocol, opts.JWTRefresh = ClientProtoInfo, true
+		opts.JWT = ""
+	})
+	require_JWTRefreshClosed(t, c, refresh, "Authorization Violation")
 }
