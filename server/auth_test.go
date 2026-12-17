@@ -800,6 +800,50 @@ func TestAuthProxyRequired(t *testing.T) {
 	drainLog()
 }
 
+func TestJWTRefreshRequiresOriginalProxy(t *testing.T) {
+	proxy, err := nkeys.CreateUser()
+	require_NoError(t, err)
+	pub, err := proxy.PublicKey()
+	require_NoError(t, err)
+	other, err := nkeys.CreateUser()
+	require_NoError(t, err)
+	otherPub, err := other.PublicKey()
+	require_NoError(t, err)
+
+	for _, test := range []struct {
+		name string
+		key  nkeys.KeyPair
+	}{{"missing", nil}, {"changed", other}} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newJWTRefreshFixtureWithOptions(t, nil, func(o *Options) {
+				o.Proxies = &ProxiesConfig{Trusted: []*ProxyConfig{{Key: pub}, {Key: otherPub}}}
+			})
+			c := f.dial()
+			claims := f.claims(func(uc *jwt.UserClaims) { uc.ProxyRequired = true })
+			connect := func(key nkeys.KeyPair, refresh bool) string {
+				t.Helper()
+				return jwtRefreshTransportProtocol(t, c, claims, func(opts *ClientOpts) {
+					opts.Protocol = ClientProtoInfo
+					opts.JWTRefresh = refresh
+					if key != nil {
+						sig, err := signAuthNonce(key, []byte(c.info.Nonce), nkeys.ContextProxyAuthNonceV1)
+						require_NoError(t, err)
+						opts.ProxySig = base64.RawURLEncoding.EncodeToString(sig)
+					}
+				})
+			}
+			c.requireNoErrors(c.command(connect(proxy, false)))
+			c.requireNoErrors(c.command(""))
+			require_JWTRefreshInfo(t, c, c.command(connect(proxy, true)))
+			require_JWTRefreshClosed(t, c, connect(test.key, true), "Authorization Violation")
+			f.server.mu.RLock()
+			registered := len(f.server.proxiedConns[pub]) + len(f.server.proxiedConns[otherPub])
+			f.server.mu.RUnlock()
+			require_Equal(t, registered, 0)
+		})
+	}
+}
+
 func TestAuthProxyCheckConnClosedDuringAuth(t *testing.T) {
 	pkp, err := nkeys.CreateUser()
 	require_NoError(t, err)

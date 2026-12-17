@@ -12833,3 +12833,1441 @@ func TestJWTOverlappingClaimsUpdatesPreservePendingSignerAndExportEnforcement(t 
 	require_True(t, accB.imports.streams[0].invalid)
 	accB.mu.RUnlock()
 }
+
+func encodeJWTRefreshOptions(t *testing.T, f *jwtRefreshFixture, c *jwtRefreshConnection, claims *jwt.UserClaims, protocol int) string {
+	t.Helper()
+	encoded, signature := jwtRefreshCredentials(t, f, c, claims)
+	options, err := json.Marshal(ClientOpts{
+		JWT: encoded, Sig: signature, JWTRefresh: true,
+		Protocol: protocol, Echo: true, Pedantic: true,
+	})
+	require_NoError(t, err)
+	return "CONNECT " + string(options) + "\r\n"
+}
+
+func (f *jwtRefreshFixture) dial() *jwtRefreshConnection {
+	t := f.t
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", f.server.Addr().String(), time.Second)
+	require_NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	c := &jwtRefreshConnection{fixture: f, conn: conn, reader: bufio.NewReader(conn)}
+	frame := c.readFrame()
+	require_Equal(t, frame.op, "INFO")
+	require_NoError(t, json.Unmarshal(frame.payload, &c.info))
+	return c
+}
+
+func connectJWTRefreshProtocol(t *testing.T, f *jwtRefreshFixture, claims *jwt.UserClaims, protocol int) *jwtRefreshConnection {
+	t.Helper()
+	c := f.dial()
+	c.requireNoErrors(c.command(jwtRefreshTransportProtocol(t, c, claims, func(opts *ClientOpts) {
+		opts.Protocol = protocol
+	})))
+	c.requireNoErrors(c.command(""))
+	return c
+}
+
+func jwtRefreshIntegrationMessage(t *testing.T, c *jwtRefreshConnection, frames []jwtRefreshFrame, sid string) jwtRefreshFrame {
+	t.Helper()
+	for {
+		for _, frame := range frames {
+			if frame.op == "-ERR" {
+				t.Fatalf("unexpected delivery protocol error: %s", frame.error)
+			}
+			if frame.op == "MSG" || frame.op == "HMSG" {
+				require_Equal(t, frame.sid, sid)
+				return frame
+			}
+		}
+		frames = []jwtRefreshFrame{c.readFrame()}
+	}
+}
+
+func require_JWTRefreshExpirationClose(t *testing.T, c *jwtRefreshConnection, deadline time.Time, reason string) {
+	t.Helper()
+	require_NoError(t, c.conn.SetReadDeadline(deadline.Add(3*time.Second)))
+	seenError := false
+	for {
+		line, err := c.reader.ReadString('\n')
+		if err != nil {
+			require_Equal(t, err, io.EOF)
+			require_True(t, seenError)
+			break
+		}
+		if strings.HasPrefix(line, "-ERR ") {
+			require_Contains(t, line, reason)
+			seenError = true
+		} else if strings.HasPrefix(line, "PING") {
+			c.write("PONG\r\n")
+		} else if strings.HasPrefix(line, "PONG") {
+			t.Fatal("expired connection confirmed a new round trip")
+		}
+	}
+	require_True(t, time.Now().Before(deadline.Add(3*time.Second)))
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		if c.fixture.server.getClient(c.info.CID) != nil {
+			return fmt.Errorf("expired connection remains registered")
+		}
+		return nil
+	})
+}
+
+func jwtRefreshConnectProtocol(token, signature string) string {
+	return fmt.Sprintf("CONNECT {\"jwt_refresh\":true,\"protocol\":1,\"jwt\":%q,\"sig\":%q,\"verbose\":false,\"pedantic\":true,\"echo\":true}\r\n", token, signature)
+}
+
+func require_JWTRefreshClosed(t *testing.T, c *jwtRefreshConnection, protocol, expected string) {
+	t.Helper()
+	target := c.serverClient()
+	target.mu.Lock()
+	var subjects []string
+	for _, sub := range target.subs {
+		subjects = append(subjects, string(sub.subject))
+	}
+	target.mu.Unlock()
+	c.write(protocol + "PING\r\n")
+	require_NoError(t, c.conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	seenError := false
+	for {
+		line, err := c.reader.ReadString('\n')
+		if err != nil {
+			require_Equal(t, err, io.EOF)
+			require_True(t, seenError)
+			break
+		}
+		if strings.HasPrefix(line, "-ERR ") {
+			require_Contains(t, line, expected)
+			seenError = true
+		} else if strings.HasPrefix(line, "PONG") {
+			t.Fatal("rejected operation produced a successful round trip")
+		} else if strings.HasPrefix(line, "INFO ") {
+			var info Info
+			require_NoError(t, json.Unmarshal([]byte(line[len("INFO "):]), &info))
+			require_False(t, info.ConnectInfo)
+		} else if strings.HasPrefix(line, "PING") {
+			c.write("PONG\r\n")
+		}
+	}
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		if c.fixture.server.getClient(c.info.CID) != nil {
+			return fmt.Errorf("rejected connection remains registered")
+		}
+		acc, err := c.fixture.server.LookupAccount(c.fixture.accountID)
+		if err != nil {
+			return err
+		}
+		if acc.NumConnections() != 0 {
+			return fmt.Errorf("rejected connection left account clients")
+		}
+		for _, subject := range subjects {
+			matches := acc.sl.Match(subject)
+			for _, sub := range matches.psubs {
+				if sub.client == target {
+					return fmt.Errorf("rejected connection left subscription interest")
+				}
+			}
+		}
+		return nil
+	})
+}
+
+type jwtRefreshFixture struct {
+	t          *testing.T
+	server     *Server
+	accountKey nkeys.KeyPair
+	accountID  string
+	systemKey  nkeys.KeyPair
+	userKey    nkeys.KeyPair
+	userID     string
+}
+
+type jwtRefreshConnection struct {
+	fixture *jwtRefreshFixture
+	conn    net.Conn
+	reader  *bufio.Reader
+	info    Info
+}
+
+type jwtRefreshFrame struct {
+	op      string
+	subject string
+	sid     string
+	reply   string
+	payload []byte
+	headers []byte
+	error   string
+}
+
+func newJWTRefreshFixture(t *testing.T, configureAccount func(*jwt.AccountClaims)) *jwtRefreshFixture {
+	t.Helper()
+	return newJWTRefreshFixtureWithOptions(t, configureAccount, nil)
+}
+
+func newJWTRefreshFixtureWithOptions(t *testing.T, configureAccount func(*jwt.AccountClaims), configureOptions func(*Options)) *jwtRefreshFixture {
+	t.Helper()
+	f := &jwtRefreshFixture{t: t}
+	var err error
+	f.accountKey, err = nkeys.CreateAccount()
+	require_NoError(t, err)
+	f.accountID, err = f.accountKey.PublicKey()
+	require_NoError(t, err)
+	f.userKey, err = nkeys.CreateUser()
+	require_NoError(t, err)
+	f.userID, err = f.userKey.PublicKey()
+	require_NoError(t, err)
+	account := jwt.NewAccountClaims(f.accountID)
+	if configureAccount != nil {
+		configureAccount(account)
+	}
+	accountJWT, err := account.Encode(oKp)
+	require_NoError(t, err)
+	systemKey, systemID := createKey(t)
+	f.systemKey = systemKey
+	systemJWT, err := jwt.NewAccountClaims(systemID).Encode(oKp)
+	require_NoError(t, err)
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		system_account: %s
+		resolver: MEM
+		resolver_preload: { %s: %s, %s: %s }
+	`, ojwt, systemID, f.accountID, accountJWT, systemID, systemJWT)))
+	opts, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	opts.NoSigs = true
+	opts.NoLog = true
+	if configureOptions != nil {
+		configureOptions(opts)
+	}
+	f.server = RunServer(opts)
+	t.Cleanup(f.server.Shutdown)
+	return f
+}
+
+func (f *jwtRefreshFixture) claims(configure func(*jwt.UserClaims)) *jwt.UserClaims {
+	claims := jwt.NewUserClaims(f.userID)
+	if configure != nil {
+		configure(claims)
+	}
+	return claims
+}
+
+func (f *jwtRefreshFixture) connect(claims *jwt.UserClaims) *jwtRefreshConnection {
+	f.t.Helper()
+	return connectJWTRefreshProtocol(f.t, f, claims, ClientProtoInfo)
+}
+
+func (c *jwtRefreshConnection) write(protocol string) {
+	c.fixture.t.Helper()
+	require_NoError(c.fixture.t, c.conn.SetWriteDeadline(time.Now().Add(2*time.Second)))
+	_, err := io.WriteString(c.conn, protocol)
+	require_NoError(c.fixture.t, err)
+}
+
+func (c *jwtRefreshConnection) readFrame() jwtRefreshFrame {
+	t := c.fixture.t
+	t.Helper()
+	require_NoError(t, c.conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	line, err := c.reader.ReadString('\n')
+	require_NoError(t, err)
+	line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+	parts := strings.Fields(line)
+	if len(parts) == 0 {
+		t.Fatal("empty protocol frame")
+	}
+	frame := jwtRefreshFrame{op: parts[0]}
+	switch frame.op {
+	case "MSG", "HMSG":
+		minimum := 4
+		if frame.op == "HMSG" {
+			minimum++
+		}
+		if len(parts) != minimum && len(parts) != minimum+1 {
+			t.Fatalf("invalid MSG header: %q", line)
+		}
+		frame.subject, frame.sid = parts[1], parts[2]
+		if len(parts) == minimum+1 {
+			frame.reply = parts[3]
+		}
+		size, err := strconv.Atoi(parts[len(parts)-1])
+		require_NoError(t, err)
+		if size < 0 || size > 1024*1024 {
+			t.Fatalf("invalid payload size: %d", size)
+		}
+		body := make([]byte, size+2)
+		_, err = io.ReadFull(c.reader, body)
+		require_NoError(t, err)
+		require_Equal(t, string(body[size:]), "\r\n")
+		frame.payload = body[:size]
+		if frame.op == "HMSG" {
+			headerSize, err := strconv.Atoi(parts[len(parts)-2])
+			require_NoError(t, err)
+			if headerSize < 0 || headerSize > size {
+				t.Fatal("invalid header size")
+			}
+			frame.headers, frame.payload = body[:headerSize], body[headerSize:size]
+		}
+	case "INFO":
+		frame.payload = []byte(strings.TrimPrefix(line, "INFO "))
+	case "-ERR":
+		frame.error = strings.TrimPrefix(line, "-ERR ")
+	case "PING":
+		c.write("PONG\r\n")
+	case "PONG", "+OK":
+	default:
+		t.Fatalf("unexpected protocol frame: %q", line)
+	}
+	return frame
+}
+
+func (c *jwtRefreshConnection) command(protocol string) []jwtRefreshFrame {
+	c.fixture.t.Helper()
+	c.write(protocol + "PING\r\n")
+	var frames []jwtRefreshFrame
+	for {
+		frame := c.readFrame()
+		if frame.op == "PONG" {
+			return frames
+		}
+		frames = append(frames, frame)
+	}
+}
+
+func require_JWTRefreshInfo(t *testing.T, c *jwtRefreshConnection, frames []jwtRefreshFrame) Info {
+	t.Helper()
+	var ack Info
+	for _, frame := range frames {
+		if frame.op != "INFO" {
+			continue
+		}
+		var info Info
+		require_NoError(t, json.Unmarshal(frame.payload, &info))
+		if info.ConnectInfo {
+			require_False(t, ack.ConnectInfo)
+			ack = info
+		}
+	}
+	require_True(t, ack.ConnectInfo)
+	require_True(t, ack.JWTRefresh)
+	require_Equal(t, ack.RemoteAccount, c.fixture.accountID)
+	require_Equal(t, ack.CID, c.info.CID)
+	return ack
+}
+
+func (c *jwtRefreshConnection) refresh(claims *jwt.UserClaims) {
+	t := c.fixture.t
+	t.Helper()
+	frames := c.command(encodeJWTRefreshOptions(t, c.fixture, c, claims, ClientProtoInfo))
+	c.requireNoErrors(frames)
+	require_JWTRefreshInfo(t, c, frames)
+}
+
+func (c *jwtRefreshConnection) refreshRemoving(claims *jwt.UserClaims, subject string) string {
+	t := c.fixture.t
+	t.Helper()
+	frames := c.command(encodeJWTRefreshOptions(t, c.fixture, c, claims, ClientProtoInfo))
+	require_Equal(t, len(frames), 2)
+	require_JWTRefreshPermissionError(t, frames[:1], "Subscription", subject)
+	require_JWTRefreshInfo(t, c, frames[1:])
+	return frames[0].error
+}
+
+func (c *jwtRefreshConnection) requireNoErrors(frames []jwtRefreshFrame) {
+	c.fixture.t.Helper()
+	for _, frame := range frames {
+		if frame.op == "-ERR" {
+			c.fixture.t.Fatalf("unexpected protocol error: %s", frame.error)
+		}
+	}
+}
+
+func (c *jwtRefreshConnection) userInfo() *UserInfo {
+	t := c.fixture.t
+	t.Helper()
+	inbox := nats.NewInbox()
+	c.requireNoErrors(c.command("SUB " + inbox + " metadata\r\n"))
+	c.write("PUB $SYS.REQ.USER.INFO " + inbox + " 0\r\n\r\n")
+	for {
+		frame := c.readFrame()
+		if frame.op == "-ERR" {
+			t.Fatalf("UserInfo request rejected: %s", frame.error)
+		}
+		if frame.op != "MSG" {
+			continue
+		}
+		require_Equal(t, frame.subject, inbox)
+		response := ServerAPIResponse{Data: &UserInfo{}}
+		require_NoError(t, json.Unmarshal(frame.payload, &response))
+		if response.Error != nil {
+			t.Fatalf("UserInfo request failed: %+v", response.Error)
+		}
+		c.requireNoErrors(c.command("UNSUB metadata\r\n"))
+		return response.Data.(*UserInfo)
+	}
+}
+
+func (c *jwtRefreshConnection) serverClient() *client {
+	c.fixture.t.Helper()
+	client := c.fixture.server.getClient(c.info.CID)
+	if client == nil {
+		c.fixture.t.Fatalf("connection %d is no longer registered", c.info.CID)
+	}
+	return client
+}
+
+func (c *jwtRefreshConnection) connectionInfo() *ConnInfo {
+	t := c.fixture.t
+	t.Helper()
+	connections, err := c.fixture.server.Connz(&ConnzOptions{CID: c.info.CID, Username: true, Subscriptions: true})
+	require_NoError(t, err)
+	require_Equal(t, len(connections.Conns), 1)
+	return connections.Conns[0]
+}
+
+func (f *jwtRefreshFixture) observer() *nats.Conn {
+	f.t.Helper()
+	encoded, err := f.claims(nil).Encode(f.accountKey)
+	require_NoError(f.t, err)
+	nc := natsConnect(f.t, f.server.ClientURL(), nats.UserJWT(func() (string, error) {
+		return encoded, nil
+	}, f.userKey.Sign), nats.NoReconnect())
+	f.t.Cleanup(nc.Close)
+	return nc
+}
+
+func jwtRefreshPublish(subject, payload string) string {
+	return fmt.Sprintf("PUB %s %d\r\n%s\r\n", subject, len(payload), payload)
+}
+
+func require_JWTRefreshMessage(t *testing.T, frames []jwtRefreshFrame, sid, payload string) {
+	t.Helper()
+	for _, frame := range frames {
+		if frame.op == "MSG" && frame.sid == sid && string(frame.payload) == payload {
+			return
+		}
+	}
+	t.Fatalf("missing message on SID %s with payload %q", sid, payload)
+}
+
+func require_JWTRefreshPermissionError(t *testing.T, frames []jwtRefreshFrame, operation, subject string) {
+	t.Helper()
+	for _, frame := range frames {
+		if frame.op == "-ERR" && strings.Contains(frame.error, "Permissions Violation") && strings.Contains(frame.error, operation) && strings.Contains(frame.error, subject) {
+			return
+		}
+	}
+	t.Fatalf("missing %s permission error for %s", operation, subject)
+}
+
+func jwtRefreshTransportProtocol(t *testing.T, c *jwtRefreshConnection, claims *jwt.UserClaims, configure func(*ClientOpts)) string {
+	t.Helper()
+	encoded, signature := jwtRefreshCredentials(t, c.fixture, c, claims)
+	opts := ClientOpts{JWT: encoded, Sig: signature, Echo: true, Pedantic: true}
+	if configure != nil {
+		configure(&opts)
+	}
+	payload, err := json.Marshal(opts)
+	require_NoError(t, err)
+	return "CONNECT " + string(payload) + "\r\n"
+}
+
+func jwtRefreshCredentials(t *testing.T, f *jwtRefreshFixture, c *jwtRefreshConnection, claims *jwt.UserClaims) (string, string) {
+	t.Helper()
+	encoded, err := claims.Encode(f.accountKey)
+	require_NoError(t, err)
+	signature, err := f.userKey.Sign([]byte(c.info.Nonce))
+	require_NoError(t, err)
+	return encoded, base64.RawURLEncoding.EncodeToString(signature)
+}
+
+func TestJWTRefreshRequiresExplicitIntent(t *testing.T) {
+	for _, test := range []struct {
+		name, connect string
+	}{
+		{"absent", "CONNECT {}\r\n"},
+		{"false", "CONNECT {\"jwt_refresh\":false}\r\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newJWTRefreshFixture(t, nil)
+			c := f.connect(f.claims(nil))
+			c.requireNoErrors(c.command("SUB events original\r\n"))
+			c.refresh(f.claims(nil))
+			require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("events", "retained")), "original", "retained")
+			frames := c.command(test.connect)
+			require_Equal(t, len(frames), 0)
+			require_Equal(t, c.connectionInfo().NumSubs, uint32(0))
+			c.requireNoErrors(c.command("SUB events replacement\r\n"))
+			require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("events", "legacy")), "replacement", "legacy")
+		})
+	}
+}
+
+func TestJWTRefreshRejectsAccountChange(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	other := *f
+	other.accountKey, other.accountID = createKey(t)
+	accountJWT, err := jwt.NewAccountClaims(other.accountID).Encode(oKp)
+	require_NoError(t, err)
+	require_NoError(t, f.server.AccountResolver().Store(other.accountID, accountJWT))
+	c := f.connect(f.claims(nil))
+	c.requireNoErrors(c.command("SUB events original\r\n"))
+	target := c.serverClient()
+	protocol := encodeJWTRefreshOptions(t, &other, c, other.claims(nil), ClientProtoInfo)
+	require_JWTRefreshClosed(t, c, protocol, "Authorization Violation")
+	target.mu.Lock()
+	account := target.acc
+	target.mu.Unlock()
+	require_NotNil(t, account)
+	require_Equal(t, account.Name, f.accountID)
+	destination, err := f.server.LookupAccount(other.accountID)
+	require_NoError(t, err)
+	require_Equal(t, destination.NumConnections(), 0)
+}
+
+func TestJWTRefreshLegacyIdentityAndAccountSwitch(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		changeAccount bool
+		changeUser    bool
+	}{
+		{name: "User", changeUser: true},
+		{name: "Account", changeAccount: true},
+		{name: "AccountAndUser", changeAccount: true, changeUser: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newJWTRefreshFixture(t, nil)
+			candidateFixture := *f
+			var err error
+			if test.changeAccount {
+				candidateFixture.accountKey, err = nkeys.CreateAccount()
+				require_NoError(t, err)
+				candidateFixture.accountID, err = candidateFixture.accountKey.PublicKey()
+				require_NoError(t, err)
+				encoded, err := jwt.NewAccountClaims(candidateFixture.accountID).Encode(oKp)
+				require_NoError(t, err)
+				require_NoError(t, f.server.AccountResolver().Store(candidateFixture.accountID, encoded))
+			}
+			if test.changeUser {
+				candidateFixture.userKey, err = nkeys.CreateUser()
+				require_NoError(t, err)
+				candidateFixture.userID, err = candidateFixture.userKey.PublicKey()
+				require_NoError(t, err)
+			}
+			observerA := f.observer()
+			observerB := observerA
+			if test.changeAccount {
+				observerB = candidateFixture.observer()
+			}
+			controlA, err := observerA.SubscribeSync("shared.event")
+			require_NoError(t, err)
+			var controlB *nats.Subscription
+			if test.changeAccount {
+				controlB, err = observerB.SubscribeSync("shared.event")
+				require_NoError(t, err)
+			}
+			require_NoError(t, observerA.Flush())
+			require_NoError(t, observerB.Flush())
+			claims := func(claims *jwt.UserClaims) {
+				claims.Pub.Allow.Add("shared.event")
+				claims.Sub.Allow.Add("shared.event")
+			}
+			c := f.connect(f.claims(claims))
+			before := c.connectionInfo()
+			accountA, err := f.server.LookupAccount(f.accountID)
+			require_NoError(t, err)
+			accountB, err := f.server.LookupAccount(candidateFixture.accountID)
+			require_NoError(t, err)
+			connectionsA, connectionsB := accountA.NumConnections(), accountB.NumConnections()
+			c.requireNoErrors(c.command("SUB shared.event old\r\n"))
+			require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("shared.event", "before")), "old", "before")
+			message, err := controlA.NextMsg(time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(message.Data), "before")
+			if test.changeAccount {
+				require_NoError(t, observerB.Publish("shared.event", []byte("other-account")))
+				require_NoError(t, observerB.Flush())
+				message, err = controlB.NextMsg(time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(message.Data), "other-account")
+			}
+			candidate, proof := jwtRefreshCredentials(t, &candidateFixture, c, candidateFixture.claims(claims))
+			options, err := json.Marshal(ClientOpts{JWT: candidate, Sig: proof, Protocol: ClientProtoInfo, Echo: true, Pedantic: true})
+			require_NoError(t, err)
+			require_Equal(t, len(c.command("CONNECT "+string(options)+"\r\n")), 0)
+			after := c.connectionInfo()
+			require_Equal(t, after.Cid, before.Cid)
+			require_Equal(t, after.Start, before.Start)
+			require_Equal(t, after.AuthorizedUser, candidateFixture.userID)
+			require_Equal(t, after.Account, candidateFixture.accountID)
+			require_Equal(t, after.NumSubs, uint32(0))
+			if test.changeAccount {
+				require_Equal(t, accountA.NumConnections(), connectionsA-1)
+				require_Equal(t, accountB.NumConnections(), connectionsB+1)
+				for _, sub := range accountA.sl.Match("shared.event").psubs {
+					require_True(t, sub.client != c.serverClient())
+				}
+			} else {
+				require_Equal(t, accountA.NumConnections(), connectionsA)
+			}
+			c.requireNoErrors(c.command("SUB shared.event new\r\n"))
+			require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("shared.event", "after")), "new", "after")
+			activeControl := controlA
+			if test.changeAccount {
+				activeControl = controlB
+			}
+			message, err = activeControl.NextMsg(time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(message.Data), "after")
+			if test.changeAccount {
+				require_NoError(t, observerA.Publish("shared.event", []byte("old-account-marker")))
+				require_NoError(t, observerA.Flush())
+				message, err = controlA.NextMsg(time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(message.Data), "old-account-marker")
+				frames := c.command(jwtRefreshPublish("shared.event", "new-account-marker"))
+				c.requireNoErrors(frames)
+				for _, frame := range frames {
+					if frame.op == "MSG" {
+						require_Equal(t, frame.sid, "new")
+						require_Equal(t, string(frame.payload), "new-account-marker")
+					}
+				}
+				require_JWTRefreshMessage(t, frames, "new", "new-account-marker")
+			}
+		})
+	}
+}
+
+func TestJWTRefreshAdvertisesCapability(t *testing.T) {
+	for _, operator := range []bool{false, true} {
+		name := "NoJWTTrust"
+		if operator {
+			name = "Operator"
+		}
+		t.Run(name, func(t *testing.T) {
+			var s *Server
+			if operator {
+				s = newJWTRefreshFixture(t, nil).server
+			} else {
+				s = RunServer(&Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+				t.Cleanup(s.Shutdown)
+			}
+			conn, err := net.DialTimeout("tcp", s.Addr().String(), time.Second)
+			require_NoError(t, err)
+			t.Cleanup(func() { conn.Close() })
+			require_NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+			line, err := bufio.NewReader(conn).ReadString('\n')
+			require_NoError(t, err)
+			require_True(t, len(line) > len("INFO "))
+			require_Equal(t, line[:len("INFO ")], "INFO ")
+			var info Info
+			require_NoError(t, json.Unmarshal([]byte(line[len("INFO "):]), &info))
+			require_Equal(t, info.JWTRefresh, operator)
+		})
+	}
+}
+
+func TestJWTRefreshAsyncInfo(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	c := f.connect(f.claims(nil))
+	f.server.mu.Lock()
+	f.server.sendAsyncInfoToClients(true, false)
+	f.server.mu.Unlock()
+	frame := c.readFrame()
+	require_Equal(t, frame.op, "INFO")
+	var info Info
+	require_NoError(t, json.Unmarshal(frame.payload, &info))
+	require_True(t, info.JWTRefresh)
+	require_False(t, info.ConnectInfo)
+	c.refresh(f.claims(nil))
+}
+
+func TestJWTRefreshRoutedQueueInterest(t *testing.T) {
+	f := newJWTRefreshFixtureWithOptions(t, nil, func(opts *Options) {
+		opts.ServerName = "refresh-a"
+		opts.Cluster.Name = "refresh"
+		opts.Cluster.Host, opts.Cluster.Port, opts.Cluster.PoolSize = "127.0.0.1", -1, -1
+	})
+	remoteOptions := f.server.getOpts().Clone()
+	remoteOptions.TrustedKeys = nil
+	remoteOptions.Port, remoteOptions.Cluster.Port = -1, -1
+	remoteOptions.ServerName = "refresh-b"
+	remoteOptions.Routes = RoutesFromStr("nats://" + f.server.ClusterAddr().String())
+	remote := RunServer(remoteOptions)
+	t.Cleanup(remote.Shutdown)
+	checkClusterFormed(t, f.server, remote)
+	remoteFixture := *f
+	remoteFixture.server = remote
+	observer := remoteFixture.observer()
+	claims := func(subject string) *jwt.UserClaims {
+		return f.claims(func(claims *jwt.UserClaims) {
+			claims.Pub.Allow.Add(subject)
+			claims.Sub.Allow.Add(subject+" workers", "chat.shared.event workers")
+		})
+	}
+	c := f.connect(claims("chat.alpha.event"))
+	before := c.connectionInfo()
+	c.requireNoErrors(c.command("SUB chat.alpha.event workers old\r\nSUB chat.shared.event workers kept\r\n"))
+	checkSubInterest(t, remote, f.accountID, "chat.alpha.event", time.Second)
+	checkSubInterest(t, remote, f.accountID, "chat.shared.event", time.Second)
+	require_NoError(t, observer.Publish("chat.alpha.event", []byte("before")))
+	require_NoError(t, observer.Flush())
+	frame := jwtRefreshIntegrationMessage(t, c, c.command(""), "old")
+	require_Equal(t, string(frame.payload), "before")
+	removed := c.refreshRemoving(claims("chat.beta.event"), "chat.alpha.event")
+	require_Contains(t, removed, "using queue \"workers\"", "sid \"old\"")
+	require_Equal(t, c.connectionInfo().NumSubs, uint32(1))
+	checkSubNoInterest(t, remote, f.accountID, "chat.alpha.event", time.Second)
+	require_NoError(t, observer.Publish("chat.shared.event", []byte("retained")))
+	require_NoError(t, observer.Flush())
+	frame = jwtRefreshIntegrationMessage(t, c, c.command(""), "kept")
+	require_Equal(t, string(frame.payload), "retained")
+	c.requireNoErrors(c.command("SUB chat.beta.event workers new\r\n"))
+	checkSubInterest(t, remote, f.accountID, "chat.beta.event", time.Second)
+	require_NoError(t, observer.Publish("chat.alpha.event", []byte("forbidden")))
+	require_NoError(t, observer.Publish("chat.beta.event", []byte("after")))
+	require_NoError(t, observer.Flush())
+	frame = jwtRefreshIntegrationMessage(t, c, c.command(""), "new")
+	require_Equal(t, string(frame.payload), "after")
+	require_JWTRefreshPermissionError(t, c.command("SUB chat.alpha.event workers denied\r\n"), "Subscription", "chat.alpha.event")
+	control, err := observer.QueueSubscribeSync("chat.beta.event", "other")
+	require_NoError(t, err)
+	require_NoError(t, observer.Flush())
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		account, err := f.server.LookupAccount(f.accountID)
+		if err != nil {
+			return err
+		}
+		for _, group := range account.sl.Match("chat.beta.event").qsubs {
+			for _, sub := range group {
+				if string(sub.queue) == "other" {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("remote control queue interest has not converged")
+	})
+	c.requireNoErrors(c.command(jwtRefreshPublish("chat.beta.event", "control")))
+	message, err := control.NextMsg(time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(message.Data), "control")
+	after := c.connectionInfo()
+	require_Equal(t, after.Cid, before.Cid)
+	require_Equal(t, after.Start, before.Start)
+}
+
+func TestJWTRefreshReplacesExpiration(t *testing.T) {
+	t.Run("extends", func(t *testing.T) {
+		f := newJWTRefreshFixture(t, nil)
+		initial := f.claims(func(claims *jwt.UserClaims) { claims.Expires = time.Now().Add(2 * time.Second).Unix() })
+		c := f.connect(initial)
+		candidate := f.claims(func(claims *jwt.UserClaims) { claims.Expires = time.Now().Add(time.Minute).Unix() })
+		c.refresh(candidate)
+		require_True(t, c.userInfo().Expires > 30*time.Second)
+		oldDeadline := time.Unix(initial.Expires, 0).Add(time.Second)
+		for time.Now().Before(oldDeadline) {
+			c.requireNoErrors(c.command(""))
+			time.Sleep(100 * time.Millisecond)
+		}
+		c.requireNoErrors(c.command("SUB extended 1\r\n"))
+		require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("extended", "alive")), "1", "alive")
+	})
+	t.Run("shortens", func(t *testing.T) {
+		f := newJWTRefreshFixture(t, nil)
+		c := f.connect(f.claims(func(claims *jwt.UserClaims) { claims.Expires = time.Now().Add(time.Minute).Unix() }))
+		candidate := f.claims(func(claims *jwt.UserClaims) { claims.Expires = time.Now().Add(2 * time.Second).Unix() })
+		c.refresh(candidate)
+		expires := c.userInfo().Expires
+		require_True(t, expires > 0 && expires <= 2*time.Second)
+		require_JWTRefreshExpirationClose(t, c, time.Unix(candidate.Expires, 0), "User Authentication Expired")
+	})
+	t.Run("finite-connection-window", func(t *testing.T) {
+		f := newJWTRefreshFixture(t, nil)
+		c := f.connect(f.claims(func(claims *jwt.UserClaims) { claims.Expires = time.Now().Add(time.Minute).Unix() }))
+		closeRange := 4 * time.Second
+		start := time.Now().UTC()
+		locale := "UTC"
+		if start.Add(-time.Second).Day() != start.Add(closeRange).Day() {
+			locale = "Etc/GMT+12"
+			location, err := time.LoadLocation(locale)
+			require_NoError(t, err)
+			start = start.In(location)
+		}
+		candidate := f.claims(func(claims *jwt.UserClaims) {
+			claims.Locale = locale
+			claims.Times = []jwt.TimeRange{newTimeRange(start.Add(-time.Second), closeRange)}
+		})
+		c.refresh(candidate)
+		expires := c.userInfo().Expires
+		require_True(t, expires > 0 && expires <= closeRange)
+		require_JWTRefreshExpirationClose(t, c, start.Add(closeRange), "User Authentication Expired")
+	})
+}
+
+func TestJWTRefreshDuringExpiration(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	c := f.connect(f.claims(nil))
+	target := c.serverClient()
+	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		unblock()
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Error("expiration callback did not finish")
+		}
+	})
+	target.mu.Lock()
+	previousJWT := target.opts.JWT
+	target.atmr = time.AfterFunc(0, func() {
+		close(entered)
+		<-release
+		target.authExpired()
+		close(finished)
+	})
+	target.mu.Unlock()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("expiration callback did not start")
+	}
+	candidate := f.claims(func(claims *jwt.UserClaims) { claims.Name = "must-not-install" })
+	c.write(encodeJWTRefreshOptions(t, f, c, candidate, ClientProtoInfo) + "PING\r\n")
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		target.mu.Lock()
+		defer target.mu.Unlock()
+		if target.atmr != nil {
+			return fmt.Errorf("refresh has not observed the running expiration callback")
+		}
+		if target.isClosed() {
+			return fmt.Errorf("test expiration closed before its release barrier")
+		}
+		return nil
+	})
+	unblock()
+	require_JWTRefreshExpirationClose(t, c, time.Now(), "User Authentication Expired")
+	target.mu.Lock()
+	currentJWT := target.opts.JWT
+	target.mu.Unlock()
+	require_True(t, currentJWT == previousJWT)
+}
+
+func TestJWTRefreshPreservesAccountExpiration(t *testing.T) {
+	deadline := time.Now().Add(2 * time.Second).Truncate(time.Second)
+	f := newJWTRefreshFixture(t, func(claims *jwt.AccountClaims) { claims.Expires = deadline.Unix() })
+	c := f.connect(f.claims(nil))
+	c.refresh(f.claims(nil))
+	require_Equal(t, c.userInfo().Expires, time.Duration(0))
+	require_JWTRefreshExpirationClose(t, c, deadline, "Account Authentication Expired")
+}
+
+func TestJWTRefreshAdmissionEvents(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	key, err := nkeys.CreateUser()
+	require_NoError(t, err)
+	user, err := key.PublicKey()
+	require_NoError(t, err)
+	credentials, err := jwt.NewUserClaims(user).Encode(f.systemKey)
+	require_NoError(t, err)
+	observer := natsConnect(t, f.server.ClientURL(), nats.UserJWT(func() (string, error) {
+		return credentials, nil
+	}, key.Sign), nats.NoReconnect())
+	t.Cleanup(observer.Close)
+	connects, err := observer.SubscribeSync(fmt.Sprintf(connectEventSubj, f.accountID))
+	require_NoError(t, err)
+	disconnects, err := observer.SubscribeSync(fmt.Sprintf(disconnectEventSubj, f.accountID))
+	require_NoError(t, err)
+	require_NoError(t, observer.Flush())
+	c := f.connect(f.claims(nil))
+	message, err := connects.NextMsg(time.Second)
+	require_NoError(t, err)
+	var initial ConnectEventMsg
+	require_NoError(t, json.Unmarshal(message.Data, &initial))
+	require_Equal(t, initial.Client.ID, c.info.CID)
+	require_True(t, initial.Client.Start != nil)
+	c.refresh(f.claims(func(claims *jwt.UserClaims) { claims.Name = "renewed-user" }))
+	require_NoError(t, c.conn.Close())
+	message, err = disconnects.NextMsg(time.Second)
+	require_NoError(t, err)
+	var closed DisconnectEventMsg
+	require_NoError(t, json.Unmarshal(message.Data, &closed))
+	require_Equal(t, closed.Client.ID, initial.Client.ID)
+	require_NotNil(t, closed.Client.Start)
+	require_Equal(t, *closed.Client.Start, *initial.Client.Start)
+	require_Equal(t, closed.Client.Account, f.accountID)
+	require_Equal(t, closed.Client.User, initial.Client.User)
+	pending, _, err := connects.Pending()
+	require_NoError(t, err)
+	require_Equal(t, pending, 0)
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		account, err := f.server.LookupAccount(f.accountID)
+		if err != nil {
+			return err
+		}
+		if account.NumConnections() != 0 {
+			return fmt.Errorf("closed target remains counted")
+		}
+		return nil
+	})
+}
+
+func TestJWTRefreshRejectsInvalidCredentials(t *testing.T) {
+	for _, name := range []string{
+		"forged", "expired", "not-yet-valid", "unknown-signing-key", "revoked-signing-key",
+		"source", "connection-type", "proxy-required", "omitted-jwt", "omitted-signature",
+		"empty-signature", "malformed-signature", "wrong-key-signature", "wrong-nonce-signature",
+		"bearer-denied", "revoked-user",
+	} {
+		t.Run(name, func(t *testing.T) {
+			key, err := nkeys.CreateAccount()
+			require_NoError(t, err)
+			keyID, err := key.PublicKey()
+			require_NoError(t, err)
+			f := newJWTRefreshFixture(t, func(ac *jwt.AccountClaims) {
+				ac.Limits.DisallowBearer = true
+				if name == "revoked-signing-key" {
+					ac.SigningKeys.Add(keyID)
+				}
+			})
+			c := f.connect(f.claims(nil))
+			c.requireNoErrors(c.command("SUB old 1\r\n"))
+			candidate := f.claims(nil)
+			signer := f.accountKey
+			sig, err := f.userKey.Sign([]byte(c.info.Nonce))
+			require_NoError(t, err)
+			signature := base64.RawURLEncoding.EncodeToString(sig)
+			switch name {
+			case "expired":
+				candidate.Expires = time.Now().Add(-time.Minute).Unix()
+			case "not-yet-valid":
+				candidate.NotBefore = time.Now().Add(time.Minute).Unix()
+			case "unknown-signing-key":
+				signer, err = nkeys.CreateAccount()
+				require_NoError(t, err)
+				candidate.IssuerAccount = f.accountID
+			case "revoked-signing-key":
+				signer = key
+				candidate.IssuerAccount = f.accountID
+				acc, err := f.server.LookupAccount(f.accountID)
+				require_NoError(t, err)
+				_, trusted := acc.hasIssuer(keyID)
+				require_True(t, trusted)
+				f.server.UpdateAccountClaims(acc, jwt.NewAccountClaims(f.accountID))
+				_, trusted = acc.hasIssuer(keyID)
+				require_False(t, trusted)
+			case "source":
+				candidate.Src.Set("192.0.2.0/24")
+			case "connection-type":
+				candidate.AllowedConnectionTypes.Add(jwt.ConnectionTypeWebsocket)
+			case "proxy-required":
+				candidate.ProxyRequired = true
+			case "omitted-jwt", "omitted-signature":
+				protocol := jwtRefreshTransportProtocol(t, c, candidate, func(opts *ClientOpts) {
+					opts.Protocol = ClientProtoInfo
+					opts.JWTRefresh = true
+					if name == "omitted-jwt" {
+						opts.JWT = ""
+					} else {
+						opts.Sig = ""
+					}
+				})
+				require_JWTRefreshClosed(t, c, protocol, "Authorization Violation")
+				return
+			case "empty-signature":
+				signature = ""
+			case "malformed-signature":
+				signature = "!invalid!"
+			case "wrong-key-signature":
+				other, err := nkeys.CreateUser()
+				require_NoError(t, err)
+				sig, err = other.Sign([]byte(c.info.Nonce))
+				require_NoError(t, err)
+				signature = base64.RawURLEncoding.EncodeToString(sig)
+			case "wrong-nonce-signature":
+				other := f.connect(f.claims(nil))
+				require_False(t, other.info.Nonce == c.info.Nonce)
+				sig, err = f.userKey.Sign([]byte(other.info.Nonce))
+				require_NoError(t, err)
+				signature = base64.RawURLEncoding.EncodeToString(sig)
+				require_NoError(t, other.conn.Close())
+			case "bearer-denied":
+				candidate.BearerToken = true
+				signature = ""
+			case "revoked-user":
+				other, err := nkeys.CreateUser()
+				require_NoError(t, err)
+				otherID, err := other.PublicKey()
+				require_NoError(t, err)
+				candidate.Subject = otherID
+				sig, err = other.Sign([]byte(c.info.Nonce))
+				require_NoError(t, err)
+				signature = base64.RawURLEncoding.EncodeToString(sig)
+				ac := jwt.NewAccountClaims(f.accountID)
+				ac.Revoke(otherID)
+				acc, err := f.server.LookupAccount(f.accountID)
+				require_NoError(t, err)
+				f.server.UpdateAccountClaims(acc, ac)
+			}
+			token, err := candidate.Encode(signer)
+			require_NoError(t, err)
+			if name == "forged" {
+				parts := strings.Split(token, ".")
+				proof, err := base64.RawURLEncoding.DecodeString(parts[2])
+				require_NoError(t, err)
+				proof[0] ^= 1
+				parts[2] = base64.RawURLEncoding.EncodeToString(proof)
+				token = strings.Join(parts, ".")
+			}
+			require_JWTRefreshClosed(t, c, jwtRefreshConnectProtocol(token, signature), "Authorization Violation")
+		})
+	}
+}
+
+func TestJWTRefreshAllowsBearerCredentials(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	c := f.connect(f.claims(nil))
+	candidate := f.claims(func(uc *jwt.UserClaims) { uc.BearerToken = true })
+	token, err := candidate.Encode(f.accountKey)
+	require_NoError(t, err)
+	c.requireNoErrors(c.command(jwtRefreshConnectProtocol(token, "")))
+	c.requireNoErrors(c.command("SUB bearer 1\r\n"))
+	c.write("PUB bearer 1\r\nx\r\n")
+	frame := c.readFrame()
+	require_Equal(t, frame.op, "MSG")
+	require_Equal(t, frame.subject, "bearer")
+}
+
+func TestJWTRefreshAppliesEffectivePermissions(t *testing.T) {
+	t.Run("account-defaults-and-explicit-user", func(t *testing.T) {
+		f := newJWTRefreshFixture(t, func(ac *jwt.AccountClaims) {
+			ac.DefaultPermissions.Pub.Allow.Add("default")
+			ac.DefaultPermissions.Sub.Allow.Add("default")
+		})
+		explicit := f.claims(func(uc *jwt.UserClaims) {
+			uc.Pub.Allow.Add("explicit")
+			uc.Sub.Allow.Add("explicit")
+		})
+		c := f.connect(explicit)
+		for i, step := range []struct {
+			claims          *jwt.UserClaims
+			allowed, denied string
+		}{{f.claims(nil), "default", "explicit"}, {explicit, "explicit", "default"}} {
+			if i == 0 {
+				c.refresh(step.claims)
+			} else {
+				c.refreshRemoving(step.claims, step.denied)
+			}
+			c.requireNoErrors(c.command("SUB " + step.allowed + " 1\r\n"))
+			c.write("PUB " + step.allowed + " 1\r\nx\r\n")
+			frame := c.readFrame()
+			require_Equal(t, frame.op, "MSG")
+			require_Equal(t, frame.subject, step.allowed)
+			require_JWTRefreshPermissionError(t, c.command("PUB "+step.denied+" 0\r\n\r\n"), "Publish", step.denied)
+			require_JWTRefreshPermissionError(t, c.command("SUB "+step.denied+" 2\r\n"), "Subscription", step.denied)
+		}
+	})
+	t.Run("scoped-key", func(t *testing.T) {
+		signer, err := nkeys.CreateAccount()
+		require_NoError(t, err)
+		signerID, err := signer.PublicKey()
+		require_NoError(t, err)
+		f := newJWTRefreshFixture(t, func(ac *jwt.AccountClaims) {
+			scope := jwt.NewUserScope()
+			scope.Key = signerID
+			scope.Template.Pub.Allow.Add("scoped")
+			scope.Template.Sub.Allow.Add("scoped")
+			scope.Template.Limits.Payload = 4
+			scope.Template.Limits.Subs = jwt.NoLimit
+			ac.SigningKeys.AddScopedSigner(scope)
+		})
+		c := f.connect(f.claims(nil))
+		candidate := f.claims(func(uc *jwt.UserClaims) { uc.SetScoped(true); uc.IssuerAccount = f.accountID })
+		token, err := candidate.Encode(signer)
+		require_NoError(t, err)
+		sig, err := f.userKey.Sign([]byte(c.info.Nonce))
+		require_NoError(t, err)
+		frames := c.command(jwtRefreshConnectProtocol(token, base64.RawURLEncoding.EncodeToString(sig)))
+		actual := c.serverClient()
+		actual.mu.Lock()
+		maxSubs := actual.msubs
+		actual.mu.Unlock()
+		require_Equal(t, maxSubs, int32(jwt.NoLimit))
+		c.requireNoErrors(frames)
+		c.requireNoErrors(c.command(jwtRefreshConnectProtocol(token, base64.RawURLEncoding.EncodeToString(sig))))
+		c.requireNoErrors(c.command("SUB scoped 1\r\n"))
+		c.write("PUB scoped 4\r\npass\r\n")
+		frame := c.readFrame()
+		require_Equal(t, string(frame.payload), "pass")
+		require_JWTRefreshPermissionError(t, c.command("PUB old 0\r\n\r\n"), "Publish", "old")
+		require_JWTRefreshPermissionError(t, c.command("SUB old 2\r\n"), "Subscription", "old")
+		require_JWTRefreshClosed(t, c, "PUB scoped 5\r\nlarge\r\n", "Maximum Payload Violation")
+	})
+}
+
+func TestJWTRefreshAccountAccounting(t *testing.T) {
+	f := newJWTRefreshFixture(t, func(ac *jwt.AccountClaims) { ac.Limits.Conn = 1 })
+	c := f.connect(f.claims(nil))
+	initial := c.connectionInfo()
+	acc, err := f.server.LookupAccount(f.accountID)
+	require_NoError(t, err)
+	c.requireNoErrors(c.command("SUB old 1\r\n"))
+	baselineSubscriptions := acc.sl.Count()
+	for i := 0; i < 5; i++ {
+		c.refresh(f.claims(nil))
+		require_Equal(t, acc.NumConnections(), 1)
+		require_Equal(t, acc.sl.Count(), baselineSubscriptions)
+		require_Equal(t, c.connectionInfo().Cid, initial.Cid)
+		require_Equal(t, c.connectionInfo().Start, initial.Start)
+		require_Equal(t, f.server.globalAccount().NumConnections(), 0)
+	}
+}
+
+func TestJWTRefreshDuringAccountUpdate(t *testing.T) {
+	signer, signerID := createKey(t)
+	_, missing := createKey(t)
+	resolver := &gatedFetchAccResolver{
+		AccountResolver: &MemAccResolver{}, acc: missing, gated: true, blocked: make(chan struct{}, 1),
+	}
+	f := newJWTRefreshFixtureWithOptions(t, func(ac *jwt.AccountClaims) {
+		ac.SigningKeys.Add(signerID)
+	}, func(opts *Options) {
+		opts.AccountResolver = resolver
+	})
+	initial := *f
+	initial.accountKey = signer
+	c := initial.connect(f.claims(func(uc *jwt.UserClaims) { uc.IssuerAccount = f.accountID }))
+	c.requireNoErrors(c.command("SUB events original\r\n"))
+	acc, err := f.server.LookupAccount(f.accountID)
+	require_NoError(t, err)
+
+	// Pause after removing the signer, before enforcing the new limits and evicting its users.
+	ac := jwt.NewAccountClaims(f.accountID)
+	ac.Imports.Add(&jwt.Import{Type: jwt.Stream, Subject: "missing.>", Account: missing})
+	ac.Limits.Subs = 1
+	updated, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- f.server.updateAccountWithClaimJWT(acc, updated) }()
+	require_ChanRead(t, resolver.blocked, 2*time.Second)
+	func() {
+		defer resolver.release(0)
+		_, active := acc.hasIssuer(signerID)
+		require_False(t, active)
+		frames := c.command(encodeJWTRefreshOptions(t, f, c, f.claims(nil), ClientProtoInfo))
+		c.requireNoErrors(frames)
+		require_JWTRefreshInfo(t, c, frames)
+		require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("events", "during")), "original", "during")
+	}()
+	require_NoError(t, require_ChanRead(t, done, 2*time.Second))
+
+	frames := c.command("SUB extra another\r\n")
+	require_Equal(t, len(frames), 1)
+	require_Contains(t, frames[0].error, "maximum subscriptions exceeded")
+	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("events", "after")), "original", "after")
+}
+
+func TestJWTRefreshAppliesLimits(t *testing.T) {
+	for _, name := range []string{"shrink", "expand", "account-ceiling", "server-ceiling"} {
+		t.Run(name, func(t *testing.T) {
+			f := newJWTRefreshFixtureWithOptions(t, func(ac *jwt.AccountClaims) {
+				ac.Limits.Payload = 8
+				ac.Limits.Subs = 3
+			}, func(opts *Options) {
+				if name == "server-ceiling" {
+					opts.MaxSubs = 2
+				}
+			})
+			oldLimit, newLimit, effective := int64(8), int64(4), int64(4)
+			oldSubs, newSubs, effectiveSubs := int64(3), int64(1), int64(1)
+			if name == "expand" {
+				oldLimit, newLimit, effective = 4, 8, 8
+				oldSubs, newSubs, effectiveSubs = 1, 3, 3
+			}
+			if name == "account-ceiling" {
+				newLimit, effective = 20, 8
+				newSubs, effectiveSubs = 20, 3
+			}
+			if name == "server-ceiling" {
+				newSubs, effectiveSubs = 20, 2
+			}
+			c := f.connect(f.claims(func(uc *jwt.UserClaims) { uc.Limits.Payload = oldLimit; uc.Limits.Subs = oldSubs }))
+			c.requireNoErrors(c.command("SUB limit.0 0\r\n"))
+			c.refresh(f.claims(func(uc *jwt.UserClaims) { uc.Limits.Payload = newLimit; uc.Limits.Subs = newSubs }))
+			for i := int64(1); i < effectiveSubs; i++ {
+				c.requireNoErrors(c.command(fmt.Sprintf("SUB limit.%d %d\r\n", i, i)))
+			}
+			frames := c.command("SUB excess extra\r\n")
+			require_Equal(t, len(frames), 1)
+			require_Contains(t, frames[0].error, "maximum subscriptions exceeded")
+			payload := strings.Repeat("x", int(effective))
+			c.write(fmt.Sprintf("PUB limit.0 %d\r\n%s\r\n", effective, payload))
+			frame := c.readFrame()
+			require_Equal(t, string(frame.payload), payload)
+			require_JWTRefreshClosed(t, c, fmt.Sprintf("PUB limit.0 %d\r\n%sx\r\n", effective+1, payload), "Maximum Payload Violation")
+		})
+	}
+}
+
+func TestJWTRefreshSubscriptionLimitAfterPruning(t *testing.T) {
+	for _, limit := range []int64{2, 1} {
+		t.Run(fmt.Sprintf("limit-%d", limit), func(t *testing.T) {
+			f := newJWTRefreshFixture(t, nil)
+			c := f.connect(f.claims(nil))
+			c.requireNoErrors(c.command("SUB revoked a\r\nSUB allowed b\r\nSUB allowed workers c\r\n"))
+			candidate := f.claims(func(uc *jwt.UserClaims) {
+				uc.Sub.Allow.Add("allowed")
+				uc.Limits.Subs = limit
+			})
+			if limit < 2 {
+				protocol := encodeJWTRefreshOptions(t, f, c, candidate, ClientProtoInfo)
+				require_JWTRefreshClosed(t, c, protocol, "maximum subscriptions exceeded")
+				return
+			}
+			c.refreshRemoving(candidate, "revoked")
+			require_Equal(t, c.connectionInfo().NumSubs, uint32(2))
+			frames := c.command("SUB allowed extra\r\n")
+			require_Equal(t, len(frames), 1)
+			require_Contains(t, frames[0].error, "maximum subscriptions exceeded")
+			frames = c.command(jwtRefreshPublish("allowed", "after"))
+			require_Equal(t, len(frames), 2)
+			require_JWTRefreshMessage(t, frames, "b", "after")
+			require_JWTRefreshMessage(t, frames, "c", "after")
+		})
+	}
+}
+
+func TestJWTRefreshEnforcesZeroSubscriptionLimit(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		t.Run(fmt.Sprintf("revoke-%t", revoke), func(t *testing.T) {
+			f := newJWTRefreshFixture(t, nil)
+			c := f.connect(f.claims(nil))
+			acc, err := f.server.LookupAccount(f.accountID)
+			require_NoError(t, err)
+			baselineSubscriptions := acc.sl.Count()
+			c.requireNoErrors(c.command("SUB old 1\r\n"))
+			candidate := f.claims(func(uc *jwt.UserClaims) { uc.Limits.Subs = 0 })
+			if revoke {
+				candidate.Sub.Deny.Add("old")
+				c.refreshRemoving(candidate, "old")
+				frames := c.command("SUB allowed extra\r\n")
+				require_Equal(t, len(frames), 1)
+				require_Contains(t, frames[0].error, "maximum subscriptions exceeded")
+			} else {
+				protocol := encodeJWTRefreshOptions(t, f, c, candidate, ClientProtoInfo)
+				require_JWTRefreshClosed(t, c, protocol, "maximum subscriptions exceeded")
+			}
+			require_Equal(t, acc.sl.Count(), baselineSubscriptions)
+		})
+	}
+}
+
+func TestJWTRefreshScopedSubscriptionLimit(t *testing.T) {
+	signer, signerID := createKey(t)
+	f := newJWTRefreshFixture(t, func(ac *jwt.AccountClaims) {
+		scope := jwt.NewUserScope()
+		scope.Key = signerID
+		scope.Template.Limits.Subs = 1
+		scope.Template.Limits.Payload = jwt.NoLimit
+		ac.SigningKeys.AddScopedSigner(scope)
+	})
+	c := f.connect(f.claims(nil))
+	c.requireNoErrors(c.command("SUB one 1\r\nSUB two 2\r\n"))
+	candidate := f.claims(func(uc *jwt.UserClaims) {
+		uc.SetScoped(true)
+		uc.IssuerAccount = f.accountID
+	})
+	scoped := *f
+	scoped.accountKey = signer
+	protocol := encodeJWTRefreshOptions(t, &scoped, c, candidate, ClientProtoInfo)
+	require_JWTRefreshClosed(t, c, protocol, "maximum subscriptions exceeded")
+}
+
+func TestJWTRefreshReplacesResponsePermissions(t *testing.T) {
+	for _, name := range []string{"remove", "replace-limit"} {
+		t.Run(name, func(t *testing.T) {
+			f := newJWTRefreshFixture(t, nil)
+			observer := f.observer()
+			sub, err := observer.SubscribeSync("reply.>")
+			require_NoError(t, err)
+			require_NoError(t, observer.Flush())
+			old := f.claims(func(uc *jwt.UserClaims) {
+				uc.Sub.Allow.Add("service")
+				uc.Resp = &jwt.ResponsePermission{MaxMsgs: 3, Expires: time.Minute}
+			})
+			c := f.connect(old)
+			c.requireNoErrors(c.command("SUB service 1\r\n"))
+			require_NoError(t, observer.PublishRequest("service", "reply.old", []byte("request")))
+			require_Equal(t, c.readFrame().op, "MSG")
+			c.requireNoErrors(c.command("PUB reply.old 1\r\nb\r\n"))
+			baseline, err := sub.NextMsg(time.Second)
+			require_NoError(t, err)
+			require_Equal(t, string(baseline.Data), "b")
+			candidate := f.claims(func(uc *jwt.UserClaims) {
+				uc.Sub.Allow.Add("service")
+				uc.Pub.Allow.Add("marker")
+				if name == "replace-limit" {
+					uc.Resp = &jwt.ResponsePermission{MaxMsgs: 1, Expires: time.Minute}
+				}
+			})
+			c.refresh(candidate)
+			require_JWTRefreshPermissionError(t, c.command("PUB reply.old 1\r\nx\r\n"), "Publish", "reply.old")
+			if name == "replace-limit" {
+				require_NoError(t, observer.PublishRequest("service", "reply.new", []byte("request")))
+				frame := c.readFrame()
+				require_Equal(t, frame.op, "MSG")
+				require_Equal(t, frame.sid, "1")
+				require_JWTRefreshPermissionError(t, c.command("PUB reply.new 1\r\nx\r\nPUB reply.new 1\r\ny\r\n"), "Publish", "reply.new")
+				msg, err := sub.NextMsg(time.Second)
+				require_NoError(t, err)
+				require_Equal(t, string(msg.Data), "x")
+			}
+			marker, err := observer.SubscribeSync("marker")
+			require_NoError(t, err)
+			require_NoError(t, observer.Flush())
+			c.requireNoErrors(c.command("PUB marker 1\r\nm\r\n"))
+			_, err = marker.NextMsg(time.Second)
+			require_NoError(t, err)
+			_, err = sub.NextMsg(50 * time.Millisecond)
+			require_Equal(t, err, nats.ErrTimeout)
+		})
+	}
+}
+
+func TestJWTRefreshPermissionsOnSameConnection(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	permissions := func(subjects ...string) *jwt.UserClaims {
+		return f.claims(func(claims *jwt.UserClaims) {
+			claims.Pub.Allow.Add(subjects...)
+			claims.Sub.Allow.Add(subjects...)
+		})
+	}
+	c := f.connect(permissions("room.a", "room.b"))
+	before := c.connectionInfo()
+	c.requireNoErrors(c.command("SUB room.a a\r\nSUB room.b b\r\n"))
+	frames := c.command(jwtRefreshPublish("room.a", "before") + jwtRefreshPublish("room.b", "before"))
+	require_JWTRefreshMessage(t, frames, "a", "before")
+	require_JWTRefreshMessage(t, frames, "b", "before")
+	observer := f.observer()
+	control, err := observer.SubscribeSync("room.a")
+	require_NoError(t, err)
+	require_NoError(t, observer.Flush())
+
+	removed := c.refreshRemoving(permissions("room.b", "room.c"), "room.a")
+	require_Contains(t, removed, "sid \"a\"")
+	after := c.connectionInfo()
+	require_Equal(t, after.Cid, before.Cid)
+	require_Equal(t, after.Start, before.Start)
+	require_Equal(t, after.Account, before.Account)
+	require_Equal(t, after.AuthorizedUser, before.AuthorizedUser)
+	require_Equal(t, after.NumSubs, uint32(1))
+	require_NoError(t, observer.Publish("room.a", []byte("control")))
+	require_NoError(t, observer.Flush())
+	frames = c.command(jwtRefreshPublish("room.b", "retained") + jwtRefreshPublish("room.c", "unsubscribed"))
+	require_Equal(t, len(frames), 1)
+	require_JWTRefreshMessage(t, frames, "b", "retained")
+	c.requireNoErrors(c.command("SUB room.c c\r\n"))
+	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("room.c", "after")), "c", "after")
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("room.a", "forbidden")), "Publish", "room.a")
+	require_JWTRefreshPermissionError(t, c.command("SUB room.a denied\r\n"), "Subscription", "room.a")
+	message, err := control.NextMsg(time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(message.Data), "control")
+	_, err = control.NextMsg(50 * time.Millisecond)
+	require_Equal(t, err, nats.ErrTimeout)
+}
+
+func TestJWTRefreshPreservesSubscriptionsAndRebuildsPermissionCaches(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	old := f.claims(func(claims *jwt.UserClaims) {
+		claims.Pub.Allow.Add("shared.>", "old.>", "auto")
+		claims.Sub.Allow.Add("shared.>", "old.>", "auto")
+		claims.Sub.Deny.Add("shared.reopened")
+	})
+	c := f.connect(old)
+	c.requireNoErrors(c.command("SUB shared.exact exact\r\nSUB shared.* wildcard\r\nSUB shared.queue workers queue\r\nSUB shared.queue forbidden revoked\r\nSUB auto auto\r\nUNSUB auto 2\r\n"))
+	frames := c.command(jwtRefreshPublish("shared.exact", "prime") + jwtRefreshPublish("old.allowed", "prime") +
+		jwtRefreshPublish("shared.reopened", "denied") + jwtRefreshPublish("auto", "first"))
+	require_Equal(t, len(frames), 3)
+	require_JWTRefreshMessage(t, frames, "exact", "prime")
+	require_JWTRefreshMessage(t, frames, "wildcard", "prime")
+	require_JWTRefreshMessage(t, frames, "auto", "first")
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("new.allowed", "denied")), "Publish", "new.allowed")
+	client := c.serverClient()
+	client.mu.Lock()
+	previous := make(map[string]*subscription, len(client.subs))
+	for sid, sub := range client.subs {
+		previous[sid] = sub
+	}
+	client.mu.Unlock()
+	require_Equal(t, len(previous), 5)
+
+	candidate := f.claims(func(claims *jwt.UserClaims) {
+		claims.Pub.Allow.Add("shared.>", "new.>", "auto")
+		claims.Sub.Allow.Add("shared.>", "new.>", "auto")
+		claims.Sub.Deny.Add("shared.blocked", "shared.queue forbidden")
+	})
+	removed := c.refreshRemoving(candidate, "shared.queue")
+	require_Contains(t, removed, "using queue \"forbidden\"", "sid \"revoked\"")
+	require_Equal(t, c.connectionInfo().NumSubs, uint32(4))
+	require_True(t, previous["revoked"].isClosed())
+	for _, sid := range []string{"exact", "wildcard", "queue", "auto"} {
+		client.mu.Lock()
+		current := client.subs[sid]
+		client.mu.Unlock()
+		require_True(t, current == previous[sid])
+		require_False(t, current.isClosed())
+	}
+
+	c.requireNoErrors(c.command("SUB new.allowed new\r\n"))
+	frames = c.command(jwtRefreshPublish("new.allowed", "new") + jwtRefreshPublish("shared.exact", "marker") +
+		jwtRefreshPublish("shared.blocked", "blocked") + jwtRefreshPublish("shared.reopened", "reopened") +
+		jwtRefreshPublish("shared.queue", "queued") + jwtRefreshPublish("auto", "second") + jwtRefreshPublish("auto", "third"))
+	require_Equal(t, len(frames), 7)
+	require_JWTRefreshMessage(t, frames, "new", "new")
+	require_JWTRefreshMessage(t, frames, "exact", "marker")
+	require_JWTRefreshMessage(t, frames, "wildcard", "marker")
+	require_JWTRefreshMessage(t, frames, "wildcard", "reopened")
+	require_JWTRefreshMessage(t, frames, "wildcard", "queued")
+	require_JWTRefreshMessage(t, frames, "queue", "queued")
+	require_JWTRefreshMessage(t, frames, "auto", "second")
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("old.allowed", "forbidden")), "Publish", "old.allowed")
+	require_JWTRefreshPermissionError(t, c.command("SUB shared.queue forbidden rejected\r\n"), "Subscription", "shared.queue")
+}
+
+func TestJWTRefreshClearsExpirationMetadata(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	initial := f.claims(func(claims *jwt.UserClaims) { claims.Expires = time.Now().Add(time.Minute).Unix() })
+	c := f.connect(initial)
+	before := c.userInfo()
+	require_True(t, before.Expires > 30*time.Second)
+	require_Equal(t, before.UserID, f.userID)
+	c.refresh(f.claims(nil))
+	after := c.userInfo()
+	require_Equal(t, after.UserID, f.userID)
+	require_Equal(t, after.Account, f.accountID)
+	if after.Expires != 0 {
+		t.Fatalf("unrestricted replacement retains public expiration %s (internal %s)", after.Expires, c.serverClient().claimExpiration())
+	}
+	require_Equal(t, c.serverClient().claimExpiration(), time.Duration(0))
+}
+
+func TestJWTRefreshRemovesOldExpiration(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	initial := f.claims(func(claims *jwt.UserClaims) { claims.Expires = time.Now().Add(2 * time.Second).Unix() })
+	c := f.connect(initial)
+	before := c.connectionInfo()
+	c.refresh(f.claims(nil))
+	deadline := time.Unix(initial.Expires, 0).Add(time.Second)
+	for time.Now().Before(deadline) {
+		c.requireNoErrors(c.command(""))
+		time.Sleep(100 * time.Millisecond)
+	}
+	c.requireNoErrors(c.command("SUB alive alive\r\n"))
+	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("alive", "after-deadline")), "alive", "after-deadline")
+	after := c.connectionInfo()
+	require_Equal(t, after.Cid, before.Cid)
+	require_Equal(t, after.Start, before.Start)
+}

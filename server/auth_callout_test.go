@@ -1425,6 +1425,45 @@ func TestAuthCalloutOperatorNoServerConfigCalloutAllowed(t *testing.T) {
 	require_Error(t, err, errors.New("operators do not allow authorization callouts to be configured directly"))
 }
 
+func TestJWTRefreshRejectsDelegatedAuthentication(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	authKey, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+	authID, err := authKey.PublicKey()
+	require_NoError(t, err)
+	serviceUser := jwt.NewUserClaims("auth-service")
+	creds := createUserCredsEx(t, serviceUser, authKey)
+	auth := jwt.NewAccountClaims(authID)
+	auth.EnableExternalAuthorization(serviceUser.Subject)
+	auth.Authorization.AllowedAccounts.Add(f.accountID)
+	require_NoError(t, f.server.AccountResolver().Store(authID, encodeClaim(t, auth, authID)))
+
+	service := natsConnect(t, f.server.ClientURL(), creds, nats.NoReconnect())
+	defer service.Close()
+	var callouts atomic.Uint32
+	natsSub(t, service, AuthCalloutSubject, func(m *nats.Msg) {
+		callouts.Add(1)
+		user, server, _, _, _ := decodeAuthRequest(t, m.Data)
+		issued := createAuthUser(t, user, "delegated", f.accountID, "", f.accountKey, 0, nil)
+		require_NoError(t, m.Respond(serviceResponse(t, user, server.ID, issued, "", 0)))
+	})
+	natsFlush(t, service)
+
+	c := f.dial()
+	require_True(t, c.info.JWTRefresh)
+	sentinel := createBasicAccountBearer(t, authKey)
+	c.requireNoErrors(c.command(fmt.Sprintf("CONNECT {\"protocol\":1,\"verbose\":false,\"jwt\":%q}\r\n", sentinel)))
+	frames := c.command("SUB events before\r\n")
+	c.requireNoErrors(frames)
+	require_JWTRefreshInfo(t, c, frames)
+	require_Equal(t, callouts.Load(), uint32(1))
+
+	// Use valid credentials for the assigned account so an account change cannot explain rejection.
+	refresh := encodeJWTRefreshOptions(t, f, c, f.claims(nil), ClientProtoInfo)
+	require_JWTRefreshClosed(t, c, refresh, "Authorization Violation")
+	require_Equal(t, callouts.Load(), uint32(1))
+}
+
 func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 	_, spub := createKey(t)
 	sysClaim := jwt.NewAccountClaims(spub)
@@ -3652,6 +3691,17 @@ func TestAuthCallout_ClientAuthErrorOperatorMode(t *testing.T) {
 }
 
 func TestOperatorModeUserRevocation(t *testing.T) {
+	// The async error callback can run before the client finishes closing.
+	requireDisconnected := func(t *testing.T, nc *nats.Conn) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+			if nc.IsConnected() {
+				return fmt.Errorf("client %q is still connected", nc.Opts.Name)
+			}
+			return nil
+		})
+	}
+
 	skp, spub := createKey(t)
 	sysClaim := jwt.NewAccountClaims(spub)
 	sysClaim.Name = "$SYS"
@@ -3780,7 +3830,7 @@ func TestOperatorModeUserRevocation(t *testing.T) {
 
 	// wait for the user to be disconnected with the error we expect
 	fwg.Wait()
-	require_Equal(t, nc.IsConnected(), false)
+	requireDisconnected(t, nc)
 
 	// update the account to remove any revocations
 	accClaim.Revocations = make(map[string]int64)
@@ -3798,8 +3848,8 @@ func TestOperatorModeUserRevocation(t *testing.T) {
 	updateAccount(t, sysNC, accJwt)
 
 	swg.Wait()
-	require_Equal(t, ncA.IsConnected(), false)
-	require_Equal(t, ncB.IsConnected(), false)
+	requireDisconnected(t, ncA)
+	requireDisconnected(t, ncB)
 }
 
 func updateAccount(t *testing.T, sys *nats.Conn, jwtToken string) {

@@ -684,6 +684,7 @@ type ClientOpts struct {
 	TLSRequired  bool   `json:"tls_required"`
 	Nkey         string `json:"nkey,omitempty"`
 	JWT          string `json:"jwt,omitempty"`
+	JWTRefresh   bool   `json:"jwt_refresh,omitempty"`
 	Sig          string `json:"sig,omitempty"`
 	Token        string `json:"auth_token,omitempty"`
 	Username     string `json:"user,omitempty"`
@@ -882,9 +883,20 @@ func (c *client) Kind() int {
 	return kind
 }
 
+type accountRegistrationMode uint8
+
+const (
+	accountRegistrationAuthenticated accountRegistrationMode = iota
+	accountRegistrationPendingAuthentication
+)
+
 // registerWithAccount will register the given user with a specific
 // account. This will change the subject namespace.
 func (c *client) registerWithAccount(acc *Account) error {
+	return c.registerWithAccountMode(acc, accountRegistrationAuthenticated)
+}
+
+func (c *client) registerWithAccountMode(acc *Account, mode accountRegistrationMode) error {
 	if acc == nil {
 		return ErrBadAccount
 	}
@@ -913,7 +925,9 @@ func (c *client) registerWithAccount(acc *Account) error {
 	kind := c.kind
 	srv := c.srv
 	c.acc = acc
-	c.applyAccountLimits()
+	if mode == accountRegistrationAuthenticated {
+		c.applyAccountLimits()
+	}
 	c.mu.Unlock()
 
 	// Check if we have a max connections violation
@@ -965,6 +979,19 @@ func (c *client) applyAccountLimits() {
 	if c.acc == nil || (c.kind != CLIENT && c.kind != LEAF) {
 		return
 	}
+	c.setAccountLimits()
+	if c.msubs != jwt.NoLimit && len(c.subs) > int(c.msubs) {
+		go func() {
+			c.maxSubsExceeded()
+			time.Sleep(20 * time.Millisecond)
+			c.closeConnection(MaxSubscriptionsExceeded)
+		}()
+	}
+}
+
+// Compute the effective user, account and server limits without enforcing them.
+// Lock is held on entry.
+func (c *client) setAccountLimits() {
 	atomic.StoreInt32(&c.mpay, jwt.NoLimit)
 	c.msubs = jwt.NoLimit
 	// Users built from a user JWT, including auth callout users, carry its limits.
@@ -1005,13 +1032,6 @@ func (c *client) applyAccountLimits() {
 	wasUnlimited = c.msubs == jwt.NoLimit
 	if minLimit(&c.msubs, mSubs) && !wasUnlimited {
 		c.Debugf("Max Subscriptions set to %d from server overrides account or user config", opts.MaxSubs)
-	}
-	if c.msubs != jwt.NoLimit && len(c.subs) > int(c.msubs) {
-		go func() {
-			c.maxSubsExceeded()
-			time.Sleep(20 * time.Millisecond)
-			c.closeConnection(MaxSubscriptionsExceeded)
-		}()
 	}
 }
 
@@ -1090,6 +1110,66 @@ func (c *client) RegisterNkeyUser(user *NkeyUser) error {
 		c.setPermissions(user.Permissions)
 	}
 	c.mu.Unlock()
+	return nil
+}
+
+// applyJWTRefresh replaces the user's authorization without leaving the account.
+func (c *client) applyJWTRefresh(user *NkeyUser, opts *ClientOpts, claims *jwt.UserClaims, validFor time.Duration) error {
+	c.mu.Lock()
+	if c.isClosed() {
+		c.mu.Unlock()
+		return ErrConnectionClosed
+	}
+	acc := c.acc
+	if acc == nil || user.Account != acc {
+		c.mu.Unlock()
+		return ErrAuthentication
+	}
+
+	// Build the new permissions and delivery filters separately. A lower
+	// limit applies only to subscriptions that would survive the refresh.
+	next := client{kind: CLIENT, srv: c.srv, acc: acc, user: user}
+	next.setPermissions(user.Permissions)
+	next.setAccountLimits()
+	var removed []*subscription
+	for _, sub := range c.subs {
+		if !next.canSubscribe(string(sub.subject), string(sub.queue)) {
+			removed = append(removed, sub)
+		}
+	}
+	if next.msubs != jwt.NoLimit && len(c.subs)-len(removed) > int(next.msubs) {
+		c.mu.Unlock()
+		return ErrTooManySubs
+	}
+
+	c.user = user
+	c.pubKey, c.tags, c.nameTag = claims.Subject, claims.Tags, claims.Name
+	c.opts.JWT, c.opts.Sig, c.opts.ProxySig = opts.JWT, opts.Sig, opts.ProxySig
+	c.opts.Nkey, c.opts.Username, c.opts.Password, c.opts.Token = _EMPTY_, _EMPTY_, _EMPTY_, _EMPTY_
+	c.ncsUser.Store(c.getAuthUserLabel())
+	c.perms, c.mperms, c.darray = next.perms, next.mperms, next.darray
+	c.replies, c.repliesSincePrune = next.replies, 0
+	atomic.StoreInt32(&c.mpay, next.mpay)
+	c.msubs = next.msubs
+	c.setExpirationLocked(claims.Claims(), validFor)
+
+	// Producers may still hold cached matches, including imported subjects.
+	// Mark them closed before releasing the delivery lock.
+	for _, sub := range removed {
+		sub.close()
+		for _, shadow := range sub.shadow {
+			shadow.close()
+		}
+		delete(c.subs, string(sub.sid))
+	}
+	c.mu.Unlock()
+
+	acc.sl.RemoveBatch(removed)
+	for _, sub := range removed {
+		c.unsubscribe(acc, sub, true, false)
+		c.srv.updateRemoteSubscription(acc, sub, -1)
+		c.reportRemovedSub(sub)
+	}
 	return nil
 }
 
@@ -1397,11 +1477,18 @@ func (c *client) mergeDenyPermissionsLocked(what denyType, denyPubs []string) {
 }
 
 // Check to see if we have an expiration for the user JWT via base claims.
-// FIXME(dlc) - Clear on connect with new JWT.
 func (c *client) setExpiration(claims *jwt.ClaimsData, validFor time.Duration) {
+	c.mu.Lock()
+	c.setExpirationLocked(claims, validFor)
+	c.mu.Unlock()
+}
+
+func (c *client) setExpirationLocked(claims *jwt.ClaimsData, validFor time.Duration) {
 	if claims.Expires == 0 {
 		if validFor != 0 {
-			c.setExpirationTimer(validFor)
+			c.setExpirationTimerUnlocked(validFor)
+		} else {
+			c.expires = time.Time{}
 		}
 		return
 	}
@@ -1411,9 +1498,9 @@ func (c *client) setExpiration(claims *jwt.ClaimsData, validFor time.Duration) {
 		expiresAt = time.Duration(claims.Expires-tn) * time.Second
 	}
 	if validFor != 0 && validFor < expiresAt {
-		c.setExpirationTimer(validFor)
+		c.setExpirationTimerUnlocked(validFor)
 	} else {
-		c.setExpirationTimer(expiresAt)
+		c.setExpirationTimerUnlocked(expiresAt)
 	}
 }
 
@@ -2321,11 +2408,11 @@ func (c *client) processErr(errStr string) {
 }
 
 // Matcher for pass/password and auth_token fields.
-var prefixAuthPat = regexp.MustCompile(`"?\s*(?:auth_token\S*?|pass\S*?)"?\s*[:=]\s*"?([^",\r\n}]*)`)
+var prefixAuthPat = regexp.MustCompile(`(?i)"?\s*(?:auth_token\S*?|pass\S*?)"?\s*[:=]\s*"?([^",\r\n}]*)`)
 
-// Exact matcher for fields sig, proxy_sig and nkey.
+// Bearer JWTs must not be exposed when tracing CONNECT.
 // Overlapping field "sig" does not match inside "proxy_sig".
-var exactAuthPat = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])"?\s*(?:proxy_sig|nkey|sig)"?\s*[:=]\s*"?([^",\r\n}]*)`)
+var exactAuthPat = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])"?\s*(?:proxy_sig|nkey|sig|jwt)"?\s*[:=]\s*"?([^",\r\n}]*)`)
 
 // removeSecretsFromTrace removes any notion of passwords/tokens from trace
 // messages for logging.
@@ -2383,6 +2470,21 @@ func (c *client) processConnect(arg []byte) error {
 		return nil
 	}
 	c.last = time.Now().UTC()
+	firstConnect := !c.flags.isSet(connectReceived)
+	if !firstConnect && c.kind == CLIENT {
+		// A refresh must supply its own credentials. Legacy CONNECTs still
+		// overlay the previous options below.
+		opts := ClientOpts{Protocol: c.opts.Protocol}
+		if err := json.Unmarshal(arg, &opts); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		if opts.JWTRefresh {
+			proto, verbose := c.opts.Protocol, c.opts.Verbose
+			c.mu.Unlock()
+			return c.processJWTRefresh(&opts, proto, verbose)
+		}
+	}
 	// Estimate RTT to start.
 	if c.kind == CLIENT {
 		c.rtt = computeRTT(c.start)
@@ -2405,7 +2507,7 @@ func (c *client) processConnect(arg []byte) error {
 	}
 	// Indicate that the CONNECT protocol has been received, and that the
 	// server now knows which protocol this client supports.
-	firstConnect := !c.flags.isSet(connectReceived)
+	c.opts.JWTRefresh = false
 	c.flags.set(connectReceived)
 	// Capture these under lock
 	c.echo = c.opts.Echo
@@ -2581,6 +2683,31 @@ func (c *client) processConnect(arg []byte) error {
 	case LEAF:
 		// Delegate the rest of processing to the leaf node
 		return c.processLeafNodeConnect(srv, arg, lang)
+	}
+	return nil
+}
+
+func (c *client) processJWTRefresh(opts *ClientOpts, proto int, verbose bool) error {
+	if c.srv == nil || !c.srv.isOperatorMode() || proto < ClientProtoInfo || opts.Protocol != proto ||
+		opts.AccountNew || opts.Account != _EMPTY_ || opts.JWT == _EMPTY_ {
+		c.authViolation()
+		return ErrAuthentication
+	}
+	if err := c.srv.refreshClientJWT(c, opts); err != nil {
+		switch err {
+		case ErrTooManySubs:
+			c.maxSubsExceeded()
+			c.closeConnection(MaxSubscriptionsExceeded)
+		case ErrConnectionClosed:
+			return err
+		default:
+			c.authViolation()
+		}
+		return err
+	}
+	c.sendConnectInfo()
+	if verbose {
+		c.sendOK()
 	}
 	return nil
 }
@@ -2803,6 +2930,7 @@ func (c *client) sendPing() {
 // Assume lock is held.
 func (c *client) generateClientInfoJSON(info Info, includeClientIP bool) []byte {
 	info.CID = c.cid
+	info.JWTRefresh = c.kind == CLIENT && c.srv != nil && c.srv.isOperatorMode()
 	if includeClientIP {
 		info.ClientIP = c.host
 	}
@@ -2893,11 +3021,17 @@ func (c *client) processPing() {
 	c.mu.Unlock()
 
 	if sendConnectInfo {
-		srv.mu.Lock()
-		info := srv.copyInfo()
-		c.mu.Lock()
-		// Keep the in-process tls_required override from the initial INFO,
-		// otherwise this async INFO would flip it back to true.
+		c.sendConnectInfo()
+	}
+}
+
+func (c *client) sendConnectInfo() {
+	srv := c.srv
+	srv.mu.Lock()
+	info := srv.copyInfo()
+	c.mu.Lock()
+	if !c.isClosed() && c.acc != nil {
+		// In-process connections retain the initial INFO's TLS override.
 		if c.iproc && info.TLSRequired && !c.flags.isSet(didTLSFirst) {
 			info.TLSRequired = false
 			info.TLSAvailable = true
@@ -2906,9 +3040,9 @@ func (c *client) processPing() {
 		info.IsSystemAccount = c.acc == srv.SystemAccount()
 		info.ConnectInfo = true
 		c.enqueueProto(c.generateClientInfoJSON(info, true))
-		c.mu.Unlock()
-		srv.mu.Unlock()
 	}
+	c.mu.Unlock()
+	srv.mu.Unlock()
 }
 
 func (c *client) processPong() {
@@ -3822,6 +3956,7 @@ func (c *client) msgHeaderForRouteOrLeaf(subj, reply []byte, rt *routeTarget, ac
 }
 
 // Create a message header for clients. Header aware.
+// The destination client lock must be held to keep framing consistent with payload stripping.
 func (c *client) msgHeader(subj, reply []byte, sub *subscription) []byte {
 	// See if we should do headers. We have to have a headers msg and
 	// the client we are going to deliver to needs to support headers as well.
@@ -4003,6 +4138,31 @@ func (c *client) deliverMsg(prodIsMQTT bool, sub *subscription, acc *Account, su
 	}
 
 	srv := client.srv
+	if c.kind == CLIENT && client.out.stc != nil && (sub.icb == nil || c.noIcb) {
+		if srv.getOpts().NoFastProducerStall {
+			mt.addEgressEvent(client, sub, errMsgTraceFastProdNoStall)
+			client.mu.Unlock()
+			return false
+		}
+		client.stalledWait(c)
+		if client.isClosed() {
+			mt.addEgressEvent(client, sub, errMsgTraceClientClosed)
+			client.mu.Unlock()
+			return false
+		}
+		// A refresh can remove the subscription or narrow a wildcard
+		// while stalledWait releases the lock.
+		if sub.isClosed() {
+			mt.addEgressEvent(client, sub, errMsgTraceSubClosed)
+			client.mu.Unlock()
+			return false
+		}
+		if client.mperms != nil && client.checkDenySub(string(subject), bytesToString(sub.queue)) {
+			mt.addEgressEvent(client, sub, errMsgTraceSubDeny)
+			client.mu.Unlock()
+			return false
+		}
+	}
 
 	// We don't want to bump the number of delivered messages to the subscription
 	// if we are doing trace-only (since really we are not sending it to the sub).
@@ -4047,6 +4207,9 @@ func (c *client) deliverMsg(prodIsMQTT bool, sub *subscription, acc *Account, su
 	// support we need to strip the headers from the payload.
 	// The actual header would have been processed correctly for us, so just
 	// need to update payload.
+	if mh == nil {
+		mh = c.msgHeader(subject, reply, sub)
+	}
 	hdrSize := c.pa.hdr
 	if c.pa.hdr > 0 && !sub.client.headers {
 		msg = msg[c.pa.hdr:]
@@ -4099,18 +4262,6 @@ func (c *client) deliverMsg(prodIsMQTT bool, sub *subscription, acc *Account, su
 		}
 
 		return didDeliver
-	}
-
-	// If we are a client and we detect that the consumer we are
-	// sending to is in a stalled state, go ahead and wait here
-	// with a limit.
-	if c.kind == CLIENT && client.out.stc != nil {
-		if srv.getOpts().NoFastProducerStall {
-			mt.addEgressEvent(client, sub, errMsgTraceFastProdNoStall)
-			client.mu.Unlock()
-			return false
-		}
-		client.stalledWait(c)
 	}
 
 	// Check for closed connection
@@ -5734,8 +5885,7 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 		}
 
 		// Normal delivery
-		mh := c.msgHeader(dsubj, creply, sub)
-		if c.deliverMsg(prodIsMQTT, sub, acc, dsubj, creply, mh, msg, rplyHasGWPrefix, checkSubClose) {
+		if c.deliverMsg(prodIsMQTT, sub, acc, dsubj, creply, nil, msg, rplyHasGWPrefix, checkSubClose) {
 			// We don't count internal deliveries, so do only when sub.icb is nil.
 			if sub.icb == nil {
 				dlvMsgs++
@@ -5972,8 +6122,7 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 
 			var delivered bool
 			if !skipDelivery {
-				mh := c.msgHeader(dsubj, creply, sub)
-				delivered = c.deliverMsg(prodIsMQTT, sub, acc, dsubj, creply, mh, msg, rplyHasGWPrefix, checkSubClose)
+				delivered = c.deliverMsg(prodIsMQTT, sub, acc, dsubj, creply, nil, msg, rplyHasGWPrefix, checkSubClose)
 				if restorePaTrace {
 					c.pa.trace = mt
 				}
@@ -6352,14 +6501,6 @@ func (c *client) awaitingAuth() bool {
 	return c.flags.isSet(expectConnect) && !c.flags.isSet(connectReceived)
 }
 
-// This will set the atmr for the JWT expiration time.
-// We will lock on entry.
-func (c *client) setExpirationTimer(d time.Duration) {
-	c.mu.Lock()
-	c.setExpirationTimerUnlocked(d)
-	c.mu.Unlock()
-}
-
 // This will set the atmr for the JWT expiration time. client lock should be held before call
 func (c *client) setExpirationTimerUnlocked(d time.Duration) {
 	c.atmr = time.AfterFunc(d, c.authExpired)
@@ -6496,7 +6637,6 @@ func (c *client) processSubsOnConfigReload(awcsti map[string]struct{}) {
 		subs     = _subs[:0]
 		_removed [32]*subscription
 		removed  = _removed[:0]
-		srv      = c.srv
 	)
 	// We will clear any mperms we have here. It will rebuild on the fly with canSubscribe,
 	// so we do that here as we collect them. We will check result down below.
@@ -6538,13 +6678,20 @@ func (c *client) processSubsOnConfigReload(awcsti map[string]struct{}) {
 	// Unsubscribe all that need to be removed and report back to client and logs.
 	for _, sub := range removed {
 		c.unsubscribe(acc, sub, true, true)
-		if len(sub.queue) > 0 {
-			c.sendErr(fmt.Sprintf("Permissions Violation for Subscription to %q using queue %q (sid %q)", sub.subject, sub.queue, sub.sid))
-			srv.Noticef("Removed sub %q using queue %q (sid %q) for %s - not authorized", sub.subject, sub.queue, sub.sid, c.getAuthUser())
-		} else {
-			c.sendErr(fmt.Sprintf("Permissions Violation for Subscription to %q (sid %q)", sub.subject, sub.sid))
-			srv.Noticef("Removed sub %q (sid %q) for %s - not authorized", sub.subject, sub.sid, c.getAuthUser())
-		}
+		c.reportRemovedSub(sub)
+	}
+}
+
+func (c *client) reportRemovedSub(sub *subscription) {
+	c.mu.Lock()
+	user := c.getAuthUser()
+	c.mu.Unlock()
+	if len(sub.queue) > 0 {
+		c.sendErr(fmt.Sprintf("Permissions Violation for Subscription to %q using queue %q (sid %q)", sub.subject, sub.queue, sub.sid))
+		c.srv.Noticef("Removed sub %q using queue %q (sid %q) for %s - not authorized", sub.subject, sub.queue, sub.sid, user)
+	} else {
+		c.sendErr(fmt.Sprintf("Permissions Violation for Subscription to %q (sid %q)", sub.subject, sub.sid))
+		c.srv.Noticef("Removed sub %q (sid %q) for %s - not authorized", sub.subject, sub.sid, user)
 	}
 }
 
@@ -6719,7 +6866,8 @@ func (c *client) clearAccountSubs(close bool) {
 
 	if !close {
 		// Register back to global account, mimicking the state after client initialization.
-		c.registerWithAccount(srv.globalAccount())
+		// Scoped user limits cannot be evaluated in this temporary account.
+		c.registerWithAccountMode(srv.globalAccount(), accountRegistrationPendingAuthentication)
 	}
 }
 
