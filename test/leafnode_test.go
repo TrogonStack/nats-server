@@ -1404,7 +1404,7 @@ func TestLeafNodeOperatorModel(t *testing.T) {
 	// Setup account and a user that will be used by the remote leaf node server.
 	// createAccount automatically registers with resolver etc..
 	_, akp := createAccount(t, s)
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp)
@@ -1427,7 +1427,7 @@ func TestLeafNodeUserPermsForConnection(t *testing.T) {
 	// Setup account and a user that will be used by the remote leaf node server.
 	// createAccount automatically registers with resolver etc..
 	acc, akp := createAccount(t, s)
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	nuc.Permissions.Pub.Allow.Add("foo.>")
@@ -1522,7 +1522,7 @@ func TestLeafNodeMultipleAccounts(t *testing.T) {
 
 	// Setup the two accounts for this server.
 	a, akp1 := createAccount(t, s)
-	kp1, _ := nkeys.CreateUser()
+	kp1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp1.Algorithm())
 	pub1, _ := kp1.PublicKey()
 	nuc1 := jwt.NewUserClaims(pub1)
 	ujwt1, err := nuc1.Encode(akp1)
@@ -1581,7 +1581,7 @@ func TestLeafNodeOperatorAndPermissions(t *testing.T) {
 	defer s.Shutdown()
 
 	_, akp := createAccount(t, s)
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 
 	// Create SRV user, with no limitations
@@ -1748,7 +1748,7 @@ func TestLeafNodeSignerUser(t *testing.T) {
 	apk1, _ := akp1.PublicKey()
 
 	// add a signing key to the account
-	akp2, err := nkeys.CreateAccount()
+	akp2, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, akp1.Algorithm())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1793,7 +1793,7 @@ func TestLeafNodeSignerUser(t *testing.T) {
 	}
 
 	// create an user signed by the signing key
-	kp1, _ := nkeys.CreateUser()
+	kp1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp2.Algorithm())
 	pub1, _ := kp1.PublicKey()
 	nuc1 := jwt.NewUserClaims(pub1)
 	nuc1.IssuerAccount = apk1
@@ -1855,7 +1855,7 @@ func TestLeafNodeExportsImports(t *testing.T) {
 	s.UpdateAccountClaims(acc1, akp1AC)
 
 	// Create the user will we use to connect the leafnode.
-	kp1, _ := nkeys.CreateUser()
+	kp1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp1.Algorithm())
 	pub1, _ := kp1.PublicKey()
 	nuc1 := jwt.NewUserClaims(pub1)
 	ujwt1, err := nuc1.Encode(akp1)
@@ -2011,7 +2011,7 @@ func TestLeafNodeExportImportComplexSetup(t *testing.T) {
 	}
 
 	// Create the user will we use to connect the leafnode.
-	kp1, _ := nkeys.CreateUser()
+	kp1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp1.Algorithm())
 	pub1, _ := kp1.PublicKey()
 	nuc1 := jwt.NewUserClaims(pub1)
 	ujwt1, err := nuc1.Encode(akp1)
@@ -2377,7 +2377,7 @@ func TestLeafNodeConnectionLimitsSingleServer(t *testing.T) {
 	}
 
 	// Create the user credentials for the leadnode connection.
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp)
@@ -2542,7 +2542,7 @@ func TestLeafNodeConnectionLimitsCluster(t *testing.T) {
 	}
 
 	// Create the user credentials for the leadnode connection.
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp)
@@ -2865,7 +2865,7 @@ func TestLeafNodeSendsAccountingEvents(t *testing.T) {
 	nc.Flush()
 
 	// Now create creds for the leafnode and connect the server.
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, lakp.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(lakp)
@@ -4521,4 +4521,32 @@ func TestLeafNodeConnectInfo(t *testing.T) {
 			checkInfoOnConnect("b", "B", false)
 		})
 	}
+}
+
+func TestLeafNodeRouteDuplicateRSubNoInterestLeak(t *testing.T) {
+	opts := testDefaultOptionsForLeafNodes()
+	opts.Cluster.Name = "xyz"
+	opts.Cluster.Host = opts.Host
+	opts.Cluster.Port = -1
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	lc := createLeafConn(t, opts.LeafNode.Host, opts.LeafNode.Port)
+	defer lc.Close()
+	_, leafExpect := setupLeaf(t, lc, 1)
+
+	rc := createRouteConn(t, opts.Cluster.Host, opts.Cluster.Port)
+	defer rc.Close()
+	checkInfoMsg(t, rc)
+	routeSend, routeExpect := setupRouteEx(t, rc, opts, "RC")
+
+	// A route can get the same RS+ twice, from the initial sync and a concurrent update.
+	routeSend("RS+ $G foo\r\nRS+ $G foo\r\nPING\r\n")
+	routeExpect(pongRe)
+	leafExpect(lsubRe)
+
+	// A single RS- must remove the interest on the leafnode.
+	routeSend("RS- $G foo\r\nPING\r\n")
+	routeExpect(pongRe)
+	leafExpect(lunsubRe)
 }

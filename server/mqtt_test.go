@@ -1530,7 +1530,7 @@ func TestMQTTTokenAuth(t *testing.T) {
 func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	// Create System Account
-	syskp, _ := nkeys.CreateAccount()
+	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	syspub, _ := syskp.PublicKey()
 	sysAc := jwt.NewAccountClaims(syspub)
 	sysjwt, err := sysAc.Encode(oKp)
@@ -1569,7 +1569,7 @@ func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 
 			okp, _ := nkeys.FromSeed(oSeed)
 
-			akp, _ := nkeys.CreateAccount()
+			akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 			apub, _ := akp.PublicKey()
 			nac := jwt.NewAccountClaims(apub)
 			// Enable Jetstream on account with lax limitations
@@ -1582,7 +1582,7 @@ func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 				t.Fatalf("Error generating account JWT: %v", err)
 			}
 
-			nkp, _ := nkeys.CreateUser()
+			nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 			pub, _ := nkp.PublicKey()
 			nuc.Subject = pub
 			jwt, err := nuc.Encode(akp)
@@ -1603,6 +1603,64 @@ func TestMQTTJWTWithAllowedConnectionTypes(t *testing.T) {
 			testMQTTCheckConnAck(t, r, test.rc, false)
 		})
 	}
+}
+
+func TestMQTTJWTUserLimits(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	syskp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	syspub, _ := syskp.PublicKey()
+	sysjwt, err := jwt.NewAccountClaims(syspub).Encode(oKp)
+	require_NoError(t, err)
+	mr := &MemAccResolver{}
+	mr.Store(syspub, sysjwt)
+	o.SystemAccount = syspub
+	o.AccountResolver = mr
+	setupAddTrusted(o)
+
+	s := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s)
+
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
+	apub, _ := akp.PublicKey()
+	nac := jwt.NewAccountClaims(apub)
+	nac.Limits.JetStreamLimits.Consumer = -1
+	nac.Limits.JetStreamLimits.Streams = -1
+	nac.Limits.JetStreamLimits.MemoryStorage = 1024 * 1024
+	nac.Limits.JetStreamLimits.DiskStorage = 1024 * 1024
+	ajwt, err := nac.Encode(oKp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, apub, ajwt)
+
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+	upub, _ := nkp.PublicKey()
+	nuc := newJWTTestUserClaims()
+	nuc.Subject = upub
+	nuc.BearerToken = true
+	nuc.Limits.Payload = 1024
+	nuc.Limits.Subs = 10
+	ujwt, err := nuc.Encode(akp)
+	require_NoError(t, err)
+
+	ci := &mqttConnInfo{cleanSess: true, user: "ignore_use_token", pass: ujwt}
+	mc, r := testMQTTConnect(t, ci, o.MQTT.Host, o.MQTT.Port)
+	defer mc.Close()
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+
+	// The JWT is only set on the client after authentication, so limits must come from the user.
+	var c *client
+	s.mu.RLock()
+	for _, cl := range s.clients {
+		if cl.isMqtt() {
+			c = cl
+		}
+	}
+	s.mu.RUnlock()
+	require_NotNil(t, c)
+	c.mu.Lock()
+	mpay, msubs := atomic.LoadInt32(&c.mpay), c.msubs
+	c.mu.Unlock()
+	require_Equal(t, mpay, 1024)
+	require_Equal(t, msubs, 10)
 }
 
 func TestMQTTUsersAuth(t *testing.T) {
@@ -3761,6 +3819,202 @@ func TestMQTTClusterRetainedMsg(t *testing.T) {
 	testMQTTSub(t, 1, mc, rc, []*mqttFilter{{filter: "bar", qos: 1}}, []byte{1})
 	// Expect the message to be delivered as retained
 	testMQTTCheckPubMsg(t, mc, rc, "bar", mqttPubQos1|mqttPubFlagRetain, []byte("msg2"))
+
+	// ReadLoop requests must not wait behind a route left pending by an earlier QoS0 PUBLISH.
+	// Leaders on server 1 put mp's requests on the route that carries "bar" to mc.
+	nc := natsConnect(t, cl.servers[0].ClientURL())
+	defer nc.Close()
+	for _, sn := range []string{mqttRetainedMsgsStreamName, mqttSessStreamName, mqttOutStreamName, mqttStreamName, mqttQoS2IncomingMsgsStreamName} {
+		cl.stepDownStreamLeader(nc, globalAccountName, sn, cl.servers[0])
+	}
+	s2 := cl.servers[1]
+	acc := s2.globalAccount()
+	acc.mu.RLock()
+	idx := acc.routePoolIdx
+	acc.mu.RUnlock()
+	var route *client
+	s2.mu.RLock()
+	s2.forEachRouteIdx(idx, func(r *client) bool {
+		route = r
+		return false
+	})
+	s2.mu.RUnlock()
+	sc := testMQTTSlowConn(t, route)
+	// About 100ms when healthy. The JS API timeout when stuck.
+	checkInTime := func(start time.Time) {
+		t.Helper()
+		if elapsed := time.Since(start); elapsed > mqttDefaultJSAPITimeout/2 {
+			t.Fatalf("Took %v, a JetStream request was stuck behind the route", elapsed)
+		}
+	}
+	checkBar := func() {
+		t.Helper()
+		for _, msg := range []string{"slow", "pending"} {
+			testMQTTCheckPubMsg(t, mc, rc, "bar", 0, []byte(msg))
+			testMQTTCheckPubMsg(t, mc2, rc2, "bar", 0, []byte(msg))
+		}
+	}
+
+	// A QoS0 retained message.
+	w := newMQTTWriter(0)
+	testMQTTWritePublishPacket(t, w, 0, false, true, "bar", 0, []byte("msg3"))
+	start := testMQTTWriteBehindSlowConn(t, sc, mp, "bar", w.Bytes())
+	testMQTTFlush(t, mp, nil, rp)
+	checkInTime(start)
+	checkBar()
+	testMQTTCheckPubMsg(t, mc, rc, "bar", 0, []byte("msg3"))
+	testMQTTCheckPubMsg(t, mc2, rc2, "bar", 0, []byte("msg3"))
+
+	// A QoS1 retained message.
+	w = newMQTTWriter(0)
+	testMQTTWritePublishPacket(t, w, 1, false, true, "baz", 2, []byte("msg4"))
+	start = testMQTTWriteBehindSlowConn(t, sc, mp, "bar", w.Bytes())
+	testMQTTReadPIPacket(mqttPacketPubAck, t, rp, 2)
+	checkInTime(start)
+	checkBar()
+
+	// A SUBSCRIBE, which saves the session.
+	w = newMQTTWriter(0)
+	w.WriteByte(mqttPacketSub | mqttSubscribeFlags)
+	w.WriteVarInt(2 + 2 + len("baz") + 1)
+	w.WriteUint16(3)
+	w.WriteString("baz")
+	w.WriteByte(1)
+	start = testMQTTWriteBehindSlowConn(t, sc, mp, "bar", w.Bytes())
+	testMQTTReadPIPacket(mqttPacketSubAck, t, rp, 3)
+	checkInTime(start)
+	rp.readByte("granted qos")
+	testMQTTCheckPubMsg(t, mp, rp, "baz", mqttPubQos1|mqttPubFlagRetain, []byte("msg4"))
+	checkBar()
+
+	// An UNSUBSCRIBE, which saves the session.
+	w = newMQTTWriter(0)
+	w.WriteByte(mqttPacketUnsub | mqttUnsubscribeFlags)
+	w.WriteVarInt(2 + 2 + len("baz"))
+	w.WriteUint16(4)
+	w.WriteString("baz")
+	start = testMQTTWriteBehindSlowConn(t, sc, mp, "bar", w.Bytes())
+	testMQTTReadPIPacket(mqttPacketUnsubAck, t, rp, 4)
+	checkInTime(start)
+	checkBar()
+
+	// A PUBREC, which stores the PUBREL.
+	testMQTTSub(t, 5, mp, rp, []*mqttFilter{{filter: "q2", qos: 2}}, []byte{2})
+	testMQTTFlush(t, mp, nil, rp)
+	testMQTTPublish(t, mc2, rc2, 2, false, false, "q2", 6, []byte("msg5"))
+	pi := testMQTTCheckPubMsgNoAck(t, mp, rp, "q2", mqttPubQoS2, []byte("msg5"))
+	w = newMQTTWriter(0)
+	w.WriteByte(mqttPacketPubRec)
+	w.WriteVarInt(2)
+	w.WriteUint16(pi)
+	start = testMQTTWriteBehindSlowConn(t, sc, mp, "bar", w.Bytes())
+	testMQTTReadPIPacket(mqttPacketPubRel, t, rp, pi)
+	checkInTime(start)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, mp, pi)
+	checkBar()
+
+	// A QoS1 will. Its own delivery leaves the route pending before its store.
+	will := &mqttWill{topic: []byte("bar"), message: []byte("will"), qos: 1}
+	wc, wr := testMQTTConnect(t, &mqttConnInfo{cleanSess: true, will: will}, srv2Opts.MQTT.Host, srv2Opts.MQTT.Port)
+	defer wc.Close()
+	testMQTTCheckConnAck(t, wr, mqttConnAckRCConnectionAccepted, false)
+	started := sc.delayNextWrite(100 * time.Millisecond)
+	testMQTTPublish(t, wc, nil, 0, false, false, "bar", 0, []byte("slow"))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Route write did not start")
+	}
+	start = time.Now()
+	wc.Close()
+	testMQTTCheckPubMsg(t, mc, rc, "bar", 0, []byte("slow"))
+	testMQTTCheckPubMsg(t, mc, rc, "bar", mqttPubQos1, []byte("will"))
+	checkInTime(start)
+	testMQTTCheckPubMsg(t, mc2, rc2, "bar", 0, []byte("slow"))
+	testMQTTCheckPubMsg(t, mc2, rc2, "bar", mqttPubQos1, []byte("will"))
+
+	// A full in-flight window. Its oldest entry is a QoS2 store behind the pending route.
+	// Grow mp's read buffer first, so that all packets arrive in a single read.
+	w = newMQTTWriter(0)
+	for range 200 {
+		testMQTTWritePublishPacket(t, w, 0, false, false, "junk", 0, make([]byte, 1000))
+	}
+	if _, err := testMQTTWrite(mp, w.Bytes()); err != nil {
+		t.Fatalf("Error writing: %v", err)
+	}
+	testMQTTFlush(t, mp, nil, rp)
+	w = newMQTTWriter(0)
+	testMQTTWritePublishPacket(t, w, 2, false, false, "q2w", 9, []byte("q"))
+	// Retransmits need no store, but each takes a slot in the window.
+	for range mqttMaxPipelined + 10 {
+		testMQTTWritePublishPacket(t, w, 2, true, false, "q2w", 9, []byte("q"))
+	}
+	start = testMQTTWriteBehindSlowConn(t, sc, mp, "bar", w.Bytes())
+	testMQTTReadPIPacket(mqttPacketPubRec, t, rp, 9)
+	checkInTime(start)
+	checkBar()
+}
+
+// testMQTTSlowConn wraps rc's connection so that its writes can be slowed down.
+func testMQTTSlowConn(t *testing.T, rc *client) *mqttSlowWriteConn {
+	t.Helper()
+	require_NotNil(t, rc)
+	sc := &mqttSlowWriteConn{}
+	rc.mu.Lock()
+	sc.Conn = rc.nc
+	rc.nc = sc
+	rc.mu.Unlock()
+	return sc
+}
+
+// testMQTTWriteBehindSlowConn starts a slow write on sc with QoS0 PUBLISH "slow" on topic.
+// Meanwhile it writes PUBLISH "pending" and packets at once, leaving sc's connection pending.
+// Returns the time of that write.
+func testMQTTWriteBehindSlowConn(t *testing.T, sc *mqttSlowWriteConn, c net.Conn, topic string, packets []byte) time.Time {
+	t.Helper()
+	started := sc.delayNextWrite(100 * time.Millisecond)
+	testMQTTPublish(t, c, nil, 0, false, false, topic, 0, []byte("slow"))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Write did not start")
+	}
+	w := newMQTTWriter(0)
+	testMQTTWritePublishPacket(t, w, 0, false, false, topic, 0, []byte("pending"))
+	w.Write(packets)
+	start := time.Now()
+	if _, err := testMQTTWrite(c, w.Bytes()); err != nil {
+		t.Fatalf("Error writing: %v", err)
+	}
+	return start
+}
+
+// mqttSlowWriteConn can delay one Write, holding the route's writeLoop in flushOutbound.
+type mqttSlowWriteConn struct {
+	net.Conn
+	mu      sync.Mutex
+	delay   time.Duration
+	started chan struct{}
+}
+
+// delayNextWrite delays the next Write by d. The channel closes when it starts.
+func (c *mqttSlowWriteConn) delayNextWrite(d time.Duration) <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.delay, c.started = d, make(chan struct{})
+	return c.started
+}
+
+func (c *mqttSlowWriteConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	d, started := c.delay, c.started
+	c.delay, c.started = 0, nil
+	c.mu.Unlock()
+	if started != nil {
+		close(started)
+		time.Sleep(d)
+	}
+	return c.Conn.Write(b)
 }
 
 func TestMQTTRetainedMsgMigration(t *testing.T) {
@@ -4169,7 +4423,8 @@ func TestMQTTLeafnodeWithoutJSToClusterWithJSNoSharedSysAcc(t *testing.T) {
 		// Use RoutesFromStr() to make an array of urls
 		urls := RoutesFromStr(fmt.Sprintf("nats://127.0.0.1:%d,nats://127.0.0.1:%d,nats://127.0.0.1:%d",
 			o1.LeafNode.Port, o2.LeafNode.Port, o3.LeafNode.Port))
-		lno.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: urls}}
+		// No compression, so that the leafnode connection can be wrapped below.
+		lno.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: urls, Compression: CompressionOpts{Mode: CompressionOff}}}
 
 		ln := RunServer(lno)
 		defer testMQTTShutdownServer(ln)
@@ -4212,6 +4467,62 @@ func TestMQTTLeafnodeWithoutJSToClusterWithJSNoSharedSysAcc(t *testing.T) {
 		// Connect from one server in the cluster check it works from there too.
 		connectAndPublish(o1)
 		testMQTTCheckPubMsg(t, mc2, rc2, "foo", mqttPubQos1, []byte("msg"))
+
+		// A PUBREL on a resumed session loads its QoS2 message from the hub.
+		// The load must not wait behind a leafnode connection left pending by an earlier QoS0 PUBLISH.
+		ci := &mqttConnInfo{clientID: "pubrel", cleanSess: false}
+		mp, rp := testMQTTConnectRetry(t, ci, lno.MQTT.Host, lno.MQTT.Port, 5)
+		testMQTTCheckConnAck(t, rp, mqttConnAckRCConnectionAccepted, false)
+		testMQTTSendPublishPacket(t, mp, 2, false, false, "foo", 7, []byte("qos2"))
+		testMQTTReadPIPacket(mqttPacketPubRec, t, rp, 7)
+		testMQTTDisconnect(t, mp, nil)
+		mp.Close()
+
+		nc := natsConnect(t, s1.ClientURL())
+		defer nc.Close()
+		sub := natsSubSync(t, nc, "bar")
+		natsFlush(t, nc)
+		checkSubInterest(t, ln, globalAccountName, "bar", 2*time.Second)
+		// The hub's first PING would release a stuck request, wait for it.
+		checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+			for _, s := range cluster {
+				s.mu.RLock()
+				for _, l := range s.leafs {
+					if l.getRTTValue() == 0 {
+						s.mu.RUnlock()
+						return errors.New("hub has not pinged the leafnode yet")
+					}
+				}
+				s.mu.RUnlock()
+			}
+			return nil
+		})
+		var leaf *client
+		ln.mu.RLock()
+		for _, l := range ln.leafs {
+			leaf = l
+		}
+		ln.mu.RUnlock()
+		sc := testMQTTSlowConn(t, leaf)
+
+		mp, rp = testMQTTConnect(t, ci, lno.MQTT.Host, lno.MQTT.Port)
+		defer mp.Close()
+		testMQTTCheckConnAck(t, rp, mqttConnAckRCConnectionAccepted, true)
+		w := newMQTTWriter(0)
+		w.WriteByte(mqttPacketPubRel | 0x2)
+		w.WriteVarInt(2)
+		w.WriteUint16(7)
+		start := testMQTTWriteBehindSlowConn(t, sc, mp, "bar", w.Bytes())
+		testMQTTReadPIPacket(mqttPacketPubComp, t, rp, 7)
+		// About 100ms when healthy. The JS API timeout when stuck.
+		if elapsed := time.Since(start); elapsed > mqttDefaultJSAPITimeout/2 {
+			t.Fatalf("Took %v, the load was stuck behind the leafnode connection", elapsed)
+		}
+		for _, want := range []string{"slow", "pending"} {
+			if m := natsNexMsg(t, sub, time.Second); string(m.Data) != want {
+				t.Fatalf("Expected %q, got %q", want, m.Data)
+			}
+		}
 	}
 	t.Run("backwards-compatibility-default-js-enabled-in-leaf", func(t *testing.T) {
 		test(t, 0) // test with JsAccDefaultDomain set to default (pointing at hub) but jetstream enabled in leaf node too
@@ -4628,6 +4939,306 @@ func TestMQTTWill(t *testing.T) {
 	}
 }
 
+func TestMQTTWillOnShutdown(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		cleanSess bool
+		qos       byte
+		retain    bool
+		ws        bool
+	}{
+		{"clean_session", true, 1, false, false},
+		{"persistent_session", false, 1, false, false},
+		{"qos2", true, 2, false, false},
+		{"retained_qos0", true, 0, true, false},
+		{"retained_qos1", true, 1, true, false},
+		{"websocket", true, 1, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, mode := range []string{"shutdown", "lame_duck", "connection_closed", "disconnect_shutdown", "disconnect_lame_duck"} {
+				t.Run(mode, func(t *testing.T) {
+					o := testMQTTDefaultOptions()
+					o.LameDuckDuration = 10 * time.Millisecond
+					o.LameDuckGracePeriod = -time.Millisecond
+					if test.ws {
+						o.Websocket.Host = "127.0.0.1"
+						o.Websocket.Port = -1
+						o.Websocket.NoTLS = true
+					}
+					s := testMQTTRunServer(t, o)
+					defer func() { s.Shutdown() }()
+
+					// Leave a durable subscriber offline to check that the Will
+					// is stored before JetStream shuts down.
+					observer := &mqttConnInfo{clientID: "observer", cleanSess: false}
+					mc, r := testMQTTConnect(t, observer, o.MQTT.Host, o.MQTT.Port)
+					testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+					testMQTTSub(t, 1, mc, r, []*mqttFilter{{filter: "will/topic", qos: 1}}, []byte{1})
+					testMQTTDisconnect(t, mc, nil)
+					mc.Close()
+
+					host, port := o.MQTT.Host, o.MQTT.Port
+					if test.ws {
+						host, port = o.Websocket.Host, o.Websocket.Port
+					}
+					willMsg := []byte("bye")
+					writer, wr := testMQTTConnect(t, &mqttConnInfo{
+						clientID:  "writer",
+						cleanSess: test.cleanSess,
+						ws:        test.ws,
+						will: &mqttWill{
+							topic:   []byte("will/topic"),
+							message: willMsg,
+							qos:     test.qos,
+							retain:  test.retain,
+						},
+					}, host, port)
+					defer writer.Close()
+					testMQTTCheckConnAck(t, wr, mqttConnAckRCConnectionAccepted, false)
+
+					disconnect := strings.HasPrefix(mode, "disconnect_")
+					if disconnect {
+						testMQTTDisconnectEx(t, writer, nil, false)
+						if test.ws {
+							// WebSocket disconnects send a CLOSE frame before EOF.
+							wc := writer.(*mqttWrapAsWs)
+							wc.SetReadDeadline(time.Now().Add(testMQTTTimeout))
+							frame, err := wc.br.ReadByte()
+							require_NoError(t, err)
+							require_Equal(t, frame, byte(wsFinalBit|wsCloseMessage))
+							wc.Close()
+						} else {
+							testMQTTExpectDisconnect(t, writer)
+						}
+					}
+					switch strings.TrimPrefix(mode, "disconnect_") {
+					case "shutdown":
+						s.Shutdown()
+					case "lame_duck":
+						s.LameDuckShutdown()
+					case "connection_closed":
+						// Wait for publication before reconnecting the observer,
+						// otherwise a QoS 0 Will could arrive while it is online.
+						nc := natsConnect(t, s.ClientURL())
+						defer nc.Close()
+						sub := natsSubSync(t, nc, "will.topic")
+						natsFlush(t, nc)
+						writer.Close()
+						msg := natsNexMsg(t, sub, time.Second)
+						require_True(t, bytes.Equal(msg.Data, willMsg))
+					}
+
+					if mode != "connection_closed" {
+						o.Port, o.MQTT.Port = -1, -1
+						if test.ws {
+							o.Websocket.Port = -1
+						}
+						s = testMQTTRunServer(t, o)
+					}
+					if mode != "connection_closed" && !disconnect && test.qos > 0 {
+						nc, js := jsClientConnect(t, s)
+						info, err := js.StreamInfo(mqttStreamName)
+						nc.Close()
+						require_NoError(t, err)
+						require_Equal(t, info.State.Msgs, uint64(1))
+					}
+					mc, r = testMQTTConnect(t, observer, o.MQTT.Host, o.MQTT.Port)
+					defer mc.Close()
+					testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
+					if !disconnect && test.qos > 0 {
+						testMQTTCheckPubMsg(t, mc, r, "will/topic", mqttPubQos1, willMsg)
+						testMQTTFlush(t, mc, nil, r)
+					}
+					testMQTTExpectNothing(t, r)
+
+					if test.retain {
+						// A new subscription must also recover the retained Will,
+						// including QoS 0 Wills which are not queued offline.
+						mc, r := testMQTTConnect(t, &mqttConnInfo{cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+						defer mc.Close()
+						testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+						testMQTTSub(t, 1, mc, r, []*mqttFilter{{filter: "will/topic", qos: 1}}, []byte{1})
+						if !disconnect {
+							testMQTTCheckPubMsg(t, mc, r, "will/topic", test.qos<<1|mqttPubFlagRetain, willMsg)
+							testMQTTFlush(t, mc, nil, r)
+						}
+						testMQTTExpectNothing(t, r)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestMQTTLameDuckGracePeriod(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	o.LameDuckGracePeriod = -250 * time.Millisecond
+	o.LameDuckDuration = 500 * time.Millisecond
+	s := testMQTTRunServer(t, o)
+	defer s.Shutdown()
+
+	var first net.Conn
+	var reader *mqttReader
+	for i := 0; i < 8; i++ {
+		mc, r := testMQTTConnect(t, &mqttConnInfo{cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+		defer mc.Close()
+		testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+		if i == 0 {
+			first, reader = mc, r
+		}
+	}
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		s.LameDuckShutdown()
+		close(done)
+	}()
+	checkFor(t, time.Second, time.Millisecond, func() error {
+		if !s.isLameDuckMode() {
+			return fmt.Errorf("not in lame-duck mode")
+		}
+		return nil
+	})
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(o.MQTT.Host, fmt.Sprint(o.MQTT.Port)), time.Second)
+	if err == nil {
+		conn.Close()
+		t.Fatal("MQTT listener is still accepting connections in lame-duck mode")
+	}
+	// Established MQTT connections must stay usable during the grace period.
+	testMQTTFlush(t, first, nil, reader)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("lame-duck shutdown did not complete")
+	}
+	// The eight connections should also use the paced drain window.
+	if elapsed := time.Since(start); elapsed < 330*time.Millisecond {
+		t.Fatalf("MQTT clients were closed too quickly: %v", elapsed)
+	}
+}
+
+func TestMQTTWillOnLeafShutdown(t *testing.T) {
+	ho := testMQTTDefaultOptions()
+	ho.Cluster.Name = "hub"
+	ho.LeafNode.Host, ho.LeafNode.Port = "127.0.0.1", -1
+	hub := testMQTTRunServer(t, ho)
+	defer hub.Shutdown()
+
+	o := testMQTTDefaultOptions()
+	o.JetStream = false
+	o.Cluster.Name = "leaf"
+	o.JsAccDefaultDomain = map[string]string{"$G": ""}
+	o.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: RoutesFromStr(fmt.Sprintf("nats://127.0.0.1:%d", ho.LeafNode.Port))}}
+	s := testMQTTRunServer(t, o)
+	defer s.Shutdown()
+	checkLeafNodeConnected(t, s)
+
+	observer := &mqttConnInfo{clientID: "observer", cleanSess: false}
+	mc, r := testMQTTConnect(t, observer, ho.MQTT.Host, ho.MQTT.Port)
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, mc, r, []*mqttFilter{{filter: "will/topic", qos: 1}}, []byte{1})
+	testMQTTDisconnect(t, mc, nil)
+	mc.Close()
+
+	const writers = 4
+	for i := 0; i < writers; i++ {
+		id := fmt.Sprintf("writer-%d", i)
+		writer, wr := testMQTTConnect(t, &mqttConnInfo{
+			clientID: id, cleanSess: true,
+			will: &mqttWill{topic: []byte("will/topic"), message: []byte(id), qos: 1},
+		}, o.MQTT.Host, o.MQTT.Port)
+		defer writer.Close()
+		testMQTTCheckConnAck(t, wr, mqttConnAckRCConnectionAccepted, false)
+	}
+	s.Shutdown()
+
+	mc, r = testMQTTConnect(t, observer, ho.MQTT.Host, ho.MQTT.Port)
+	defer mc.Close()
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
+	seen := make(map[string]bool)
+	for i := 0; i < writers; i++ {
+		flags, pi, _, payload := testMQTTGetPubMsgEx(t, mc, r, "will/topic", nil)
+		require_Equal(t, flags, mqttPubQos1)
+		require_False(t, seen[string(payload)])
+		seen[string(payload)] = true
+		testMQTTSendPIPacket(mqttPacketPubAck, t, mc, pi)
+	}
+	for i := 0; i < writers; i++ {
+		require_True(t, seen[fmt.Sprintf("writer-%d", i)])
+	}
+	testMQTTFlush(t, mc, nil, r)
+	testMQTTExpectNothing(t, r)
+}
+
+func TestMQTTShutdownReadLoopWait(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
+			o := testMQTTDefaultOptions()
+			o.MQTT.JSAPITimeout = 20 * time.Millisecond
+			if !enabled {
+				o.MQTT.Port = 0
+			}
+			s := testMQTTRunServer(t, o)
+			defer s.Shutdown()
+			l := &captureWarnLogger{warn: make(chan string, 10)}
+			s.SetLogger(l, false, false)
+			s.mqtt.readLoopWG.Add(1)
+			var release sync.Once
+			defer release.Do(s.mqtt.readLoopWG.Done)
+			done := make(chan struct{})
+			go func() {
+				s.Shutdown()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				release.Do(s.mqtt.readLoopWG.Done)
+				<-done
+				t.Fatal("MQTT read loops prevented shutdown from completing")
+			}
+			select {
+			case warning := <-l.warn:
+				require_True(t, enabled)
+				require_Equal(t, warning, "Timed out waiting for MQTT clients to close")
+			default:
+				require_False(t, enabled)
+			}
+		})
+	}
+}
+
+func TestMQTTShutdownPendingConnect(t *testing.T) {
+	for _, tlsHandshake := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", tlsHandshake), func(t *testing.T) {
+			o := testMQTTDefaultOptions()
+			if tlsHandshake {
+				o = testMQTTDefaultTLSOptions(t, false)
+				o.MQTT.TLSTimeout = 30
+			}
+			s := testMQTTRunServer(t, o)
+			defer s.Shutdown()
+			mc, err := net.Dial("tcp", net.JoinHostPort(o.MQTT.Host, fmt.Sprint(o.MQTT.Port)))
+			require_NoError(t, err)
+			defer mc.Close()
+			checkClientsCount(t, s, 1)
+
+			// Neither a missing CONNECT nor an unfinished TLS handshake may
+			// prevent shutdown from waiting for the MQTT read loops to exit.
+			done := make(chan struct{})
+			go func() {
+				s.Shutdown()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("shutdown is waiting on an incomplete connection")
+			}
+		})
+	}
+}
+
 func TestMQTTQoS2WillReject(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.MQTT.rejectQoS2Pub = true
@@ -4697,6 +5308,20 @@ func TestMQTTWillRetain(t *testing.T) {
 			// Wait for the server to process the connection close, which will
 			// cause the "will" message to be published (and retained).
 			checkClientsCount(t, s, 1)
+			// The will is retained after the client is removed.
+			sm := &s.mqtt.sessmgr
+			sm.mu.Lock()
+			asm := sm.sessions[globalAccountName]
+			sm.mu.Unlock()
+			require_NotNil(t, asm)
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				asm.mu.RLock()
+				defer asm.mu.RUnlock()
+				if _, ok := asm.retmsgs.Find([]byte("will.topic")); !ok {
+					return errors.New("will not retained yet")
+				}
+				return nil
+			})
 
 			// Create subscription on will topic and expect will message.
 			mcs, rs := testMQTTConnect(t, &mqttConnInfo{cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
@@ -4875,6 +5500,31 @@ func TestMQTTPublishRetain(t *testing.T) {
 			testMQTTCheckConnAck(t, rs1, mqttConnAckRCConnectionAccepted, false)
 			testMQTTPublish(t, mc1, rs1, 0, false, test.retained, "foo", 0, []byte(test.sentValue))
 			testMQTTFlush(t, mc1, nil, rs1)
+
+			// Subscriptions only see a retained message once it's processed from the stream.
+			if test.retained {
+				sm := &s.mqtt.sessmgr
+				sm.mu.Lock()
+				asm := sm.sessions[globalAccountName]
+				sm.mu.Unlock()
+				require_NotNil(t, asm)
+				mset, err := s.globalAccount().lookupStream(mqttRetainedMsgsStreamName)
+				require_NoError(t, err)
+				checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+					lseq := mset.lastSeq()
+					asm.mu.RLock()
+					defer asm.mu.RUnlock()
+					rm, ok := asm.retmsgs.Find([]byte("foo"))
+					if test.sentValue == _EMPTY_ {
+						if ok {
+							return errors.New("retained message not removed yet")
+						}
+					} else if !ok || rm.sseq != lseq {
+						return errors.New("retained message not processed yet")
+					}
+					return nil
+				})
+			}
 
 			mc2, rs2 := testMQTTConnect(t, &mqttConnInfo{cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 			defer mc2.Close()
@@ -5363,6 +6013,72 @@ func TestMQTTSubscribeDenyRetainedAndQoSReplay(t *testing.T) {
 	testMQTTSub(t, 1, mc, rc, []*mqttFilter{{filter: "#", qos: 0}}, []byte{0})
 	// Only the allowed retained message is delivered (with the RETAIN flag set).
 	testMQTTCheckPubMsg(t, mc, rc, "foo/ret", mqttPubFlagRetain, []byte("retained-allowed"))
+	testMQTTExpectNothing(t, rc)
+}
+
+func TestMQTTLeafnodePermissionsNoImplicitMQTTPrefix(t *testing.T) {
+	hubConf := createConfFile(t, fmt.Appendf(nil, `
+		server_name: hub
+		listen: "127.0.0.1:-1"
+		jetstream { store_dir: %q }
+		mqtt { listen: "127.0.0.1:-1" }
+		leafnodes { listen: "127.0.0.1:-1" }
+		authorization {
+			users: [
+				{ user: mqtt, password: pass }
+				{ user: leaf, password: pass, permissions: { publish: "foo.>", subscribe: "foo.>" } }
+			]
+		}
+	`, t.TempDir()))
+	hub, ohub := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+
+	leafConf := createConfFile(t, fmt.Appendf(nil, `
+		server_name: leaf
+		listen: "127.0.0.1:-1"
+		leafnodes { remotes [ { urls: [ nats-leaf://leaf:pass@127.0.0.1:%d ] } ] }
+	`, ohub.LeafNode.Port))
+	leaf, _ := RunServerWithConfig(leafConf)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, hub)
+	checkLeafNodeConnected(t, leaf)
+
+	nc := natsConnect(t, leaf.ClientURL())
+	defer nc.Close()
+	allowed := natsSubSync(t, nc, "foo.>")
+	internal := natsSubSync(t, nc, "$MQTT.>")
+	natsFlush(t, nc)
+	checkSubInterest(t, hub, globalAccountName, "foo.x", time.Second)
+
+	mc, rc := testMQTTConnect(t, &mqttConnInfo{clientID: "sub", user: "mqtt", pass: "pass"}, ohub.MQTT.Host, ohub.MQTT.Port)
+	defer mc.Close()
+	testMQTTCheckConnAck(t, rc, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, mc, rc, []*mqttFilter{{filter: "secret/x", qos: 1}}, []byte{1})
+	testMQTTFlush(t, mc, nil, rc)
+
+	mp, rp := testMQTTConnect(t, &mqttConnInfo{cleanSess: true, user: "mqtt", pass: "pass"}, ohub.MQTT.Host, ohub.MQTT.Port)
+	defer mp.Close()
+	testMQTTCheckConnAck(t, rp, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, mp, rp, 1, false, false, "foo/x", 1, []byte("allowed"))
+	testMQTTPublish(t, mp, rp, 1, false, true, "secret/x", 2, []byte("secret"))
+	testMQTTCheckPubMsg(t, mc, rc, "secret/x", mqttPubQos1, []byte("secret"))
+
+	// The leaf receives MQTT messages on subjects it is allowed to subscribe to.
+	msg := natsNexMsg(t, allowed, time.Second)
+	require_Equal(t, msg.Subject, "foo.x")
+	require_Equal(t, string(msg.Data), "allowed")
+
+	// But not the internal MQTT traffic, such as messages, retained messages and sessions.
+	if msg, err := internal.NextMsg(250 * time.Millisecond); err == nil {
+		t.Fatalf("Expected no internal MQTT message, got %q", msg.Subject)
+	}
+
+	// The leaf must also not be able to inject messages into the MQTT stream.
+	im := nats.NewMsg(mqttStreamSubjectPrefix + "secret.x")
+	im.Header.Set(mqttNatsHeader, "1")
+	im.Data = []byte("injected")
+	require_NoError(t, nc.PublishMsg(im))
+	natsFlush(t, nc)
 	testMQTTExpectNothing(t, rc)
 }
 
@@ -8964,7 +9680,7 @@ func TestMQTTJSApiMapping(t *testing.T) {
                         user:h
                         password:x
                         permissions: {
-                            subscribe: {allow: ["foo", "bar", "_INBOX.>"], deny: ["baz"] }
+                            subscribe: {allow: ["foo", "bar", "_INBOX.>", "$MQTT.>"], deny: ["baz"] }
                         }
                     }
                 ]
@@ -9601,6 +10317,20 @@ func TestMQTTRetainedMessageWithDelSubjectIsNotRestored(t *testing.T) {
 	mc, r = testMQTTConnectRetry(t, &mqttConnInfo{cleanSess: true}, o.MQTT.Host, o.MQTT.Port, 5)
 	defer mc.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+	// Retained messages are restored asynchronously.
+	sm := &s.mqtt.sessmgr
+	sm.mu.Lock()
+	asm := sm.sessions[globalAccountName]
+	sm.mu.Unlock()
+	require_NotNil(t, asm)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		asm.mu.RLock()
+		defer asm.mu.RUnlock()
+		if _, ok := asm.retmsgs.Find([]byte("foo.ok")); !ok {
+			return errors.New("retained message not restored yet")
+		}
+		return nil
+	})
 	testMQTTSub(t, 1, mc, r, []*mqttFilter{{filter: "foo/+", qos: 0}}, []byte{0})
 	testMQTTCheckPubMsg(t, mc, r, "foo/ok", mqttPubFlagRetain, []byte("ok"))
 	testMQTTExpectNothing(t, r)
@@ -10069,8 +10799,9 @@ func mqttBenchPubQoS0(b *testing.B, subject, payload string, numSubs int) {
 	b.StopTimer()
 	b.ReportAllocs()
 	o := testMQTTDefaultOptions()
+	o.StoreDir = b.TempDir()
 	s := RunServer(o)
-	defer testMQTTShutdownServer(s)
+	defer s.Shutdown()
 
 	ci := &mqttConnInfo{clientID: "pub", cleanSess: true}
 	c, br := testMQTTConnect(b, ci, o.MQTT.Host, o.MQTT.Port)
@@ -10121,7 +10852,6 @@ func mqttBenchPubQoS0(b *testing.B, subject, payload string, numSubs int) {
 	}
 	b.StopTimer()
 	c.Close()
-	s.Shutdown()
 }
 
 func mqttBenchConsumeMsgQoS0(c net.Conn, total int64, dch chan<- error) {
@@ -10141,9 +10871,10 @@ func mqttBenchConsumeMsgQoS0(c net.Conn, total int64, dch chan<- error) {
 func mqttBenchPubQoS1(b *testing.B, subject, payload string, numSubs int) {
 	b.StopTimer()
 	o := testMQTTDefaultOptions()
+	o.StoreDir = b.TempDir()
 	o.MQTT.MaxAckPending = 0xFFFF
 	s := RunServer(o)
-	defer testMQTTShutdownServer(s)
+	defer s.Shutdown()
 
 	ci := &mqttConnInfo{cleanSess: true}
 	c, br := testMQTTConnect(b, ci, o.MQTT.Host, o.MQTT.Port)
@@ -10230,7 +10961,6 @@ func mqttBenchPubQoS1(b *testing.B, subject, payload string, numSubs int) {
 	}
 	b.StopTimer()
 	c.Close()
-	s.Shutdown()
 }
 
 func mqttBenchConsumeMsgQos1(c net.Conn, total, size int, dch chan<- error) {
@@ -11088,4 +11818,139 @@ func TestMQTTQoS2UntrackedPubRecNotStored(t *testing.T) {
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, rpi)
 	testMQTTExpectNothing(t, r)
+}
+
+// https://github.com/nats-io/nats-server/issues/8790
+func TestMQTTQoS1RetainPubAckPipelineOrderAndPing(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	s := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s)
+
+	mcp, mpr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer mcp.Close()
+	testMQTTCheckConnAck(t, mpr, mqttConnAckRCConnectionAccepted, false)
+
+	// Send a burst of QoS 1 retained messages back-to-back without waiting for PUBACKs.
+	const numMsgs = 50
+	for pi := uint16(1); pi <= numMsgs; pi++ {
+		testMQTTSendPublishPacket(t, mcp, 1, false, true, "foo", pi, []byte(fmt.Sprintf("msg-%d", pi)))
+	}
+
+	// Send PINGREQ immediately after the burst: readLoop must not be blocked
+	// waiting for JetStream acks, and must promptly respond with PINGRESP.
+	w := newMQTTWriter(0)
+	w.WriteByte(mqttPacketPing)
+	w.WriteByte(0)
+	mcp.Write(w.Bytes())
+
+	// Read packets until we receive all PUBACKs in order and the PINGRESP.
+	var gotPingResp bool
+	var nextPI uint16 = 1
+	for nextPI <= numMsgs || !gotPingResp {
+		b, _ := testMQTTReadPacket(t, mpr)
+		switch pt := b & mqttPacketMask; pt {
+		case mqttPacketPubAck:
+			rpi, err := mpr.readUint16("packet identifier")
+			if err != nil {
+				t.Fatalf("Error reading packet identifier: %v", err)
+			}
+			if rpi != nextPI {
+				t.Fatalf("Expected PUBACK for pi=%v, got pi=%v (out of order)", nextPI, rpi)
+			}
+			nextPI++
+		case mqttPacketPingResp:
+			gotPingResp = true
+		default:
+			t.Fatalf("Unexpected packet type: %x", pt)
+		}
+	}
+	if !gotPingResp {
+		t.Fatal("Expected PINGRESP")
+	}
+
+	// Verify that a new subscriber receives the latest retained message with RETAIN=1.
+	mcs, msr := testMQTTConnect(t, &mqttConnInfo{clientID: "sub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer mcs.Close()
+	testMQTTCheckConnAck(t, msr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, mcs, msr, []*mqttFilter{{filter: "foo", qos: 1}}, []byte{1})
+
+	pflags, _ := testMQTTGetPubMsg(t, mcs, msr, "foo", []byte(fmt.Sprintf("msg-%d", numMsgs)))
+	if !mqttIsRetained(pflags) {
+		t.Fatalf("Expected retained flag on received message, got %v", pflags)
+	}
+}
+
+func TestMQTTQoS2RetainPubCompPipeline(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	s := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s)
+
+	mcp, mpr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub2", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer mcp.Close()
+	testMQTTCheckConnAck(t, mpr, mqttConnAckRCConnectionAccepted, false)
+
+	// Send QoS2 PUBLISH with RETAIN=1.
+	pi := uint16(42)
+	testMQTTSendPublishPacket(t, mcp, 2, false, true, "bar", pi, []byte("qos2-retained"))
+
+	// Receive PUBREC.
+	testMQTTReadPIPacket(mqttPacketPubRec, t, mpr, pi)
+
+	// Send PUBREL.
+	testMQTTSendPIPacket(mqttPacketPubRel|0x2, t, mcp, pi)
+
+	// Receive PUBCOMP (waited for delivery store, held delete, and retain store).
+	testMQTTReadPIPacket(mqttPacketPubComp, t, mpr, pi)
+
+	// Send PINGREQ to ensure readLoop is responsive.
+	testMQTTFlush(t, mcp, nil, mpr)
+
+	// Verify subscriber gets the retained message.
+	mcs, msr := testMQTTConnect(t, &mqttConnInfo{clientID: "sub2", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer mcs.Close()
+	testMQTTCheckConnAck(t, msr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, mcs, msr, []*mqttFilter{{filter: "bar", qos: 2}}, []byte{2})
+
+	pflags, _ := testMQTTGetPubMsg(t, mcs, msr, "bar", []byte("qos2-retained"))
+	if !mqttIsRetained(pflags) {
+		t.Fatalf("Expected retained flag, got %v", pflags)
+	}
+}
+
+func TestMQTTQoS0RetainSynchronous(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	s := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s)
+
+	mcp, mpr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub0", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer mcp.Close()
+	testMQTTCheckConnAck(t, mpr, mqttConnAckRCConnectionAccepted, false)
+
+	// Send a burst of QoS 0 retained messages back-to-back.
+	const numMsgs = 50
+	for i := 1; i <= numMsgs; i++ {
+		testMQTTSendPublishPacket(t, mcp, 0, false, true, "baz", 0, []byte(fmt.Sprintf("msg-%d", i)))
+	}
+
+	// Send PINGREQ immediately after the burst to ensure no PUBACKs are emitted.
+	w := newMQTTWriter(0)
+	w.WriteByte(mqttPacketPing)
+	w.WriteByte(0)
+	mcp.Write(w.Bytes())
+
+	b, _ := testMQTTReadPacket(t, mpr)
+	if pt := b & mqttPacketMask; pt != mqttPacketPingResp {
+		t.Fatalf("Expected PINGRESP, got packet type %x", pt)
+	}
+
+	// Verify that a new subscriber immediately receives the latest retained message with RETAIN=1.
+	mcs, msr := testMQTTConnect(t, &mqttConnInfo{clientID: "sub0", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer mcs.Close()
+	testMQTTCheckConnAck(t, msr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, mcs, msr, []*mqttFilter{{filter: "baz", qos: 0}}, []byte{0})
+
+	pflags, _ := testMQTTGetPubMsg(t, mcs, msr, "baz", []byte(fmt.Sprintf("msg-%d", numMsgs)))
+	if !mqttIsRetained(pflags) {
+		t.Fatalf("Expected retained flag on received message, got %v", pflags)
+	}
 }

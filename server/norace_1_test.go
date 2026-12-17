@@ -765,7 +765,7 @@ func TestNoRaceFetchAccountDoesNotRegisterAccountTwice(t *testing.T) {
 
 	// Let's create a user account.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	jwt, _ := nac.Encode(okp)
@@ -5054,7 +5054,9 @@ func TestNoRaceJetStreamAccountLimitsAndRestartForceSnapshot(t *testing.T) {
 	c.waitOnLeader()
 	c.waitOnStreamLeader("$JS", "TEST")
 
-	checkFor(t, 2*time.Second, 500*time.Millisecond, func() error {
+	// The first catchup request can race the leader's sync subscription.
+	// It's only retried after streamCatchupStartInterval.
+	checkFor(t, 2*streamCatchupStartInterval, 200*time.Millisecond, func() error {
 		return checkState(t, c, "$JS", "TEST")
 	})
 	for _, cs := range c.servers {

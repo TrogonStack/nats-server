@@ -24,6 +24,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"os"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -1180,6 +1181,33 @@ func TestClientQueueScopedSubscribeDenyBlocksOnlyMatchingQueue(t *testing.T) {
 			require_Equal(t, "secret", string(natsNexMsg(t, plain, time.Second).Data))
 		})
 	}
+}
+
+func TestClientCanSubscribeWildcardNotCoveredByAllow(t *testing.T) {
+	c := &client{}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Allow: []string{"foo.*"}},
+	})
+	require_True(t, c.canSubscribe("foo.bar"))
+	require_True(t, c.canSubscribe("foo.*"))
+	require_False(t, c.canSubscribe("foo.>"))
+	require_False(t, c.canSubscribe(">"))
+	require_False(t, c.canSubscribe("foo.bar.baz"))
+}
+
+func TestClientCanSubscribeWildcardNotCoveredByDeny(t *testing.T) {
+	c := &client{}
+	c.setPermissions(&Permissions{
+		Subscribe: &SubjectPermission{Deny: []string{"foo.*"}},
+	})
+	require_False(t, c.canSubscribe("foo.bar"))
+	require_False(t, c.canSubscribe("foo.*"))
+
+	// Broader than the deny, so allowed but filtered on delivery.
+	require_True(t, c.canSubscribe("foo.>"))
+	require_True(t, c.mperms != nil)
+	require_True(t, c.checkDenySub("foo.bar", _EMPTY_))
+	require_False(t, c.checkDenySub("foo.bar.baz", _EMPTY_))
 }
 
 func TestClientSetPermissionsClearsStaleMsgDenyState(t *testing.T) {
@@ -2744,15 +2772,139 @@ func TestFlushOutboundPartialWriteKeepsPoolBufferCapacity(t *testing.T) {
 	}
 }
 
+func TestFlushOutboundRouteSlowConsumerCountedOnce(t *testing.T) {
+	opts := DefaultOptions()
+	s := &Server{opts: opts}
+
+	fakeConn := &testConnPartialWriteTimeout{maxWrite: 10}
+	c := &client{srv: s, kind: ROUTER, nc: fakeConn}
+	c.initClient()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Each flush times out after a partial write, the route stays a slow consumer.
+	c.queueOutbound(make([]byte, 100))
+	for range 2 {
+		c.flushOutbound()
+	}
+	require_False(t, c.isClosed())
+	require_Equal(t, atomic.LoadInt64(&s.slowConsumers), 1)
+	require_Equal(t, s.scStats.routes.Load(), 1)
+}
+
 type captureNoticeLogger struct {
 	DummyLogger
 	notices []string
 }
 
+const (
+	remoteURLLogUser     = "log-test-user"
+	remoteURLLogPassword = "log-test-password"
+)
+
 func (l *captureNoticeLogger) Noticef(format string, v ...any) {
 	l.Lock()
 	l.notices = append(l.notices, fmt.Sprintf(format, v...))
 	l.Unlock()
+}
+
+// runServerWithNoticeLogger starts a server with a captureNoticeLogger installed
+// before Start, so that notices emitted during startup and solicitation are captured.
+func runServerWithNoticeLogger(t *testing.T, o *Options) (*Server, *captureNoticeLogger) {
+	t.Helper()
+	s, err := NewServer(o)
+	require_NoError(t, err)
+	l := &captureNoticeLogger{}
+	s.SetLogger(l, true, true)
+	s.Start()
+	if !s.ReadyForConnections(10 * time.Second) {
+		t.Fatal("Server not ready")
+	}
+	return s, l
+}
+
+// checkNoticeContains waits for a captured notice containing expected.
+func checkNoticeContains(t *testing.T, l *captureNoticeLogger, expected string) {
+	t.Helper()
+	checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+		l.Lock()
+		defer l.Unlock()
+		for _, n := range l.notices {
+			if strings.Contains(n, expected) {
+				return nil
+			}
+		}
+		return fmt.Errorf("notices do not contain %q: %v", expected, l.notices)
+	})
+}
+
+// checkNoticeNotContains checks captured notices after the server has shut down.
+func checkNoticeNotContains(t *testing.T, l *captureNoticeLogger, unexpected ...string) {
+	t.Helper()
+	l.Lock()
+	defer l.Unlock()
+	for _, n := range l.notices {
+		for _, value := range unexpected {
+			if strings.Contains(n, value) {
+				t.Fatalf("Notice contains unexpected %q: %s", value, n)
+			}
+		}
+	}
+}
+
+// TestCloseConnectionLogsRemoteURLBeforeInfo verifies that early close notices
+// retain the destination hostname without exposing credentials or a remote name.
+func TestCloseConnectionLogsRemoteURLBeforeInfo(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		kind    int
+		created string
+		closed  string
+	}{
+		{"route", ROUTER, "Route connection created (", "Router"},
+		{"gateway", GATEWAY, `Creating outbound gateway connection to "B" (`, "Gateway"},
+		{"leafnode", LEAF, "Leafnode connection created for account: $G (", "Leafnode"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
+			require_NoError(t, err)
+			defer listener.Close()
+
+			host := fmt.Sprintf("localhost:%d", listener.Addr().(*net.TCPAddr).Port)
+			u := &url.URL{Scheme: "nats", Host: host, User: url.UserPassword(remoteURLLogUser, remoteURLLogPassword)}
+			o := DefaultOptions()
+			switch test.kind {
+			case ROUTER:
+				o.Cluster.resolver = &localhostResolver{}
+				o.Routes = []*url.URL{u}
+			case GATEWAY:
+				o = testGatewayOptionsFromToWithURLs(t, "A", "B", []string{u.String()})
+				o.Gateway.resolver = &localhostResolver{}
+			case LEAF:
+				u.Scheme = "nats-leaf"
+				o.Cluster.Name = _EMPTY_
+				o.Cluster.Port = 0
+				o.LeafNode.resolver = &localhostResolver{}
+				o.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{u}}}
+			}
+			s, l := runServerWithNoticeLogger(t, o)
+			defer s.Shutdown()
+
+			require_NoError(t, listener.SetDeadline(time.Now().Add(2*time.Second)))
+			conn, err := listener.AcceptTCP()
+			require_NoError(t, err)
+			defer conn.Close()
+			checkNoticeContains(t, l, test.created+host+")")
+
+			// Send EOF without INFO. Keep the read side open so unread CONNECT
+			// data cannot turn the close into a TCP reset.
+			require_NoError(t, conn.CloseWrite())
+			checkNoticeContains(t, l, test.closed+" connection closed: "+ClientClosed.String()+" - Host: "+host)
+			s.Shutdown()
+			checkNoticeNotContains(t, l, remoteURLLogUser, remoteURLLogPassword, "Remote:")
+		})
+	}
 }
 
 func TestCloseConnectionLogsReason(t *testing.T) {
@@ -2928,10 +3080,6 @@ func TestClientConnectionName(t *testing.T) {
 }
 
 func TestClientLimits(t *testing.T) {
-	accKp, err := nkeys.CreateAccount()
-	if err != nil {
-		t.Fatalf("Error creating account key: %v", err)
-	}
 	uKp, err := nkeys.CreateUser()
 	if err != nil {
 		t.Fatalf("Error creating user key: %v", err)
@@ -2974,10 +3122,7 @@ func TestClientLimits(t *testing.T) {
 			uc := jwt.NewUserClaims(uPub)
 			uc.Limits.Subs = int64(test.client)
 			uc.Limits.Payload = int64(test.client)
-			c.opts.JWT, err = uc.Encode(accKp)
-			if err != nil {
-				t.Fatalf("Error encoding jwt: %v", err)
-			}
+			c.user = buildInternalNkeyUser(uc, nil, c.acc)
 			c.applyAccountLimits()
 			if c.mpay != test.expect {
 				t.Fatalf("payload %d not as expected %d", c.mpay, test.expect)
@@ -3003,10 +3148,12 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 	nuc.IssuerAccount = apub // != Issuer (spub) so the signingKeys lookup runs
 	nuc.Limits.Payload = jwt.NoLimit
 	nuc.Limits.Subs = jwt.NoLimit
-	ujwt, err := nuc.Encode(skp)
+	// Encoding sets the issuer to the signing key.
+	_, err := nuc.Encode(skp)
 	require_NoError(t, err)
 
 	// The scope stored in the account's signing keys map.
+	sid, _ := skp.ID()
 	scope := jwt.NewUserScope()
 	scope.Key = spub
 	scope.Template.Limits.Payload = jwt.NoLimit
@@ -3015,11 +3162,11 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 	acc := &Account{Name: apub, Issuer: apub}
 	acc.mpay = jwt.NoLimit
 	acc.msubs = jwt.NoLimit
-	acc.signingKeys = map[string]jwt.Scope{spub: scope}
+	acc.signingKeys = map[string]jwt.Scope{sid: scope}
 
 	srv := &Server{opts: &Options{}}
 	c := &client{srv: srv, acc: acc, kind: CLIENT}
-	c.opts.JWT = ujwt
+	c.user = buildInternalNkeyUser(nuc, nil, acc)
 
 	const iters = 1000
 	var wg sync.WaitGroup
@@ -3039,7 +3186,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
 		for range iters {
 			acc.mu.Lock()
 			acc.signingKeys = make(map[string]jwt.Scope)
-			acc.signingKeys[spub] = scope
+			acc.signingKeys[sid] = scope
 			acc.signingKeys[acc.Name] = nil
 			acc.mu.Unlock()
 		}
@@ -3054,15 +3201,17 @@ func TestClientApplyAccountLimitsMpayAtomicRace(t *testing.T) {
 	apub, _ := akp.PublicKey()
 	skp, _ := nkeys.CreateAccount()
 	spub, _ := skp.PublicKey()
+	sid, _ := skp.ID()
 
 	// Build a user JWT issued by the signing key on behalf of the account.
 	nkp, _ := nkeys.CreateUser()
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
-	nuc.IssuerAccount = apub // != Issuer (spub) so the scoped signingKeys branch runs
+	nuc.IssuerAccount = apub // != Issuer (sid) so the scoped signingKeys branch runs
 	nuc.Limits.Payload = 2048
 	nuc.Limits.Subs = 20
-	ujwt, err := nuc.Encode(skp)
+	// Encoding sets the issuer to the signing key.
+	_, err := nuc.Encode(skp)
 	require_NoError(t, err)
 
 	// The scope stored in the account's signing keys map, carrying a Payload
@@ -3075,11 +3224,11 @@ func TestClientApplyAccountLimitsMpayAtomicRace(t *testing.T) {
 	acc := &Account{Name: apub, Issuer: apub}
 	acc.mpay = jwt.NoLimit
 	acc.msubs = jwt.NoLimit
-	acc.signingKeys = map[string]jwt.Scope{spub: scope}
+	acc.signingKeys = map[string]jwt.Scope{sid: scope}
 
 	srv := &Server{opts: &Options{}}
 	c := &client{srv: srv, acc: acc, kind: CLIENT}
-	c.opts.JWT = ujwt
+	c.user = buildInternalNkeyUser(nuc, nil, acc)
 
 	// Sanity: ensure we actually hit the scoped-signing-key branch.
 	c.applyAccountLimits()
@@ -4254,7 +4403,7 @@ func TestInProcessAllowedConnectionType(t *testing.T) {
 
 			buildMemAccResolver(s)
 
-			kp, _ := nkeys.CreateAccount()
+			kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 			aPub, _ := kp.PublicKey()
 			claim := jwt.NewAccountClaims(aPub)
 			aJwt, err := claim.Encode(oKp)
@@ -4512,12 +4661,13 @@ func TestLogConnectionAuthInfo(t *testing.T) {
 		c.kind = CLIENT
 		nonce := make([]byte, 32)
 		c.nonce = nonce
-		sig, _ := kp.Sign(nonce)
+		sig, err := signAuthNonce(kp, nonce, nkeys.ContextClientAuthNonceV1)
+		require_NoError(t, err)
 		sigEncoded := base64.RawURLEncoding.EncodeToString(sig)
 
 		connectArg := fmt.Sprintf(`{"verbose":false,"pedantic":false,"nkey":"%s","sig":"%s"}`, nkey, sigEncoded)
 
-		err := c.processConnect([]byte(connectArg))
+		err = c.processConnect([]byte(connectArg))
 		require_NoError(t, err)
 
 		connStr := c.ncs.Load()
@@ -5195,6 +5345,238 @@ func TestClientMsgsMetric(t *testing.T) {
 	}
 }
 
+func TestMaxConnectLineDefaults(t *testing.T) {
+	// 1. Plain classical non-operator server keeps max_connect_line == max_control_line.
+	oPlain := DefaultOptions()
+	setBaselineOptions(oPlain)
+	require_Equal(t, oPlain.MaxControlLine, int32(MAX_CONTROL_LINE_SIZE))
+	require_Equal(t, oPlain.MaxConnectLine, int32(MAX_CONTROL_LINE_SIZE))
+
+	// 2. Lowered max_control_line is respected (including in operator mode).
+	opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	opPub, _ := opKP.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	_, err = oc.Encode(opKP)
+	require_NoError(t, err)
+
+	oLowered := DefaultOptions()
+	oLowered.MaxControlLine = 1024
+	oLowered.TrustedOperators = []*jwt.OperatorClaims{oc}
+	setBaselineOptions(oLowered)
+	require_Equal(t, oLowered.MaxConnectLine, int32(1024))
+
+	// 3. Operator mode with default max_control_line defaults max_connect_line to 64 KiB.
+	oOp := DefaultOptions()
+	oOp.TrustedOperators = []*jwt.OperatorClaims{oc}
+	setBaselineOptions(oOp)
+	require_Equal(t, oOp.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 4. Static PQ NKey user defaults max_connect_line to 64 KiB.
+	pqUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	pqPub, _ := pqUser.PublicKey()
+	oPQ := DefaultOptions()
+	oPQ.Nkeys = []*NkeyUser{{Nkey: pqPub}}
+	setBaselineOptions(oPQ)
+	require_Equal(t, oPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 5. Non-operator config-mode auth_callout with classical Ed25519 issuer/auth_users
+	// still defaults max_connect_line to 64 KiB so ML-DSA clients can connect to callout.
+	edAcc, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	edAccPub, _ := edAcc.PublicKey()
+	edUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	edUserPub, _ := edUser.PublicKey()
+	oCallout := DefaultOptions()
+	oCallout.AuthCallout = &AuthCallout{
+		Issuer:    edAccPub,
+		AuthUsers: []string{edUserPub},
+	}
+	setBaselineOptions(oCallout)
+	require_Equal(t, oCallout.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 6. Explicit PQ algorithm in allowed_algorithms defaults max_connect_line to 64 KiB.
+	oAllowedPQ := DefaultOptions()
+	oAllowedPQ.AllowedAlgorithms = []string{"ML-DSA-44", "ed25519-nkey"}
+	setBaselineOptions(oAllowedPQ)
+	require_Equal(t, oAllowedPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+
+	// 7. A trusted proxy with a PQ key defaults max_connect_line to 64 KiB, with an Ed25519 key it doesn't.
+	for _, tc := range []struct {
+		alg      nkeys.Alg
+		expected int32
+	}{
+		{nkeys.AlgEd25519, MAX_CONTROL_LINE_SIZE},
+		{nkeys.AlgMLDSA87, MAX_CONNECT_LINE_SIZE},
+	} {
+		proxyKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, tc.alg)
+		require_NoError(t, err)
+		proxyPub, _ := proxyKP.PublicKey()
+		oProxy := DefaultOptions()
+		oProxy.Proxies = &ProxiesConfig{Trusted: []*ProxyConfig{{Key: proxyPub}}}
+		setBaselineOptions(oProxy)
+		require_Equal(t, oProxy.MaxConnectLine, tc.expected)
+	}
+}
+
+func TestMaxConnectLineEnforcementAndReload(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		port: -1
+		max_control_line: 256
+		max_connect_line: 1024
+		cluster {
+			name: "mccl-test"
+			listen: 127.0.0.1:-1
+		}
+	`))
+	defer removeFile(t, conf)
+
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	var sendConnectOn func(conn net.Conn, br *bufio.Reader, payloadLen int, splitAt int, isRoute bool) string
+	dial := func(addr string) (net.Conn, *bufio.Reader) {
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		require_NoError(t, err)
+		require_NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+		br := bufio.NewReader(conn)
+		infoLine, err := br.ReadString('\n')
+		require_NoError(t, err)
+		require_True(t, strings.HasPrefix(infoLine, "INFO "))
+		return conn, br
+	}
+
+	sendConnect := func(addr string, payloadLen int, splitAt int, isRoute bool) string {
+		conn, br := dial(addr)
+		defer conn.Close()
+		return sendConnectOn(conn, br, payloadLen, splitAt, isRoute)
+	}
+	sendConnectOn = func(conn net.Conn, br *bufio.Reader, payloadLen int, splitAt int, isRoute bool) string {
+		var err error
+		prefix := `CONNECT {"verbose":false,"pedantic":false,"name":"`
+		if isRoute {
+			prefix = `CONNECT {"verbose":false,"pedantic":false,"cluster":"mccl-test","name":"`
+		}
+		suffix := "\"}\r\n"
+		padLen := payloadLen - len(prefix) - len(suffix)
+		require_True(t, padLen > 0)
+		frame := prefix + strings.Repeat("a", padLen) + suffix
+		if splitAt > 0 && splitAt < len(frame) {
+			_, err = conn.Write([]byte(frame[:splitAt]))
+			require_NoError(t, err)
+			time.Sleep(15 * time.Millisecond)
+			_, err = conn.Write([]byte(frame[splitAt:]))
+			require_NoError(t, err)
+		} else {
+			_, err = conn.Write([]byte(frame))
+			require_NoError(t, err)
+		}
+		if !isRoute {
+			_, _ = conn.Write([]byte("PING\r\n"))
+		}
+		line, _ := br.ReadString('\n')
+		return line
+	}
+
+	clientAddr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
+	routeAddr := fmt.Sprintf("127.0.0.1:%d", opts.Cluster.Port)
+
+	// Client under limit (800 <= 1024) succeeds, both contiguous and split across reads.
+	require_Equal(t, sendConnect(clientAddr, 800, 0, false), "PONG\r\n")
+	require_Equal(t, sendConnect(clientAddr, 800, 300, false), "PONG\r\n")
+
+	// Client over limit (1200 > 1024) fails with maximum control line exceeded, contiguous and split.
+	require_Contains(t, sendConnect(clientAddr, 1200, 0, false), "maximum control line exceeded")
+	require_Contains(t, sendConnect(clientAddr, 1200, 500, false), "maximum control line exceeded")
+
+	// Route effective limit is max(mccl=1024, mcl*16=4096) = 4096.
+	// Over 1024 but under 4096 is accepted (not rejected with maximum control line exceeded).
+	routeUnder := sendConnect(routeAddr, 2000, 700, true)
+	require_False(t, strings.Contains(routeUnder, "maximum control line exceeded"))
+	// Over 4096 is rejected with maximum control line exceeded.
+	routeOver := sendConnect(routeAddr, 4500, 0, true)
+	require_Contains(t, routeOver, "maximum control line exceeded")
+
+	// A CONNECT without a newline is rejected once it's over the limit.
+	conn, br := dial(clientAddr)
+	_, err := conn.Write([]byte(`CONNECT {"name":"` + strings.Repeat("a", 1200)))
+	require_NoError(t, err)
+	line, _ := br.ReadString('\n')
+	require_Contains(t, line, "maximum control line exceeded")
+	conn.Close()
+
+	reloadMaxConnectLine := func(mccl int) {
+		t.Helper()
+		newConf := fmt.Sprintf(`
+			port: %d
+			max_control_line: 256
+			max_connect_line: %d
+			cluster {
+				name: "mccl-test"
+				listen: 127.0.0.1:%d
+			}
+		`, opts.Port, mccl, opts.Cluster.Port)
+		require_NoError(t, os.WriteFile(conf, []byte(newConf), 0600))
+		require_NoError(t, s.Reload())
+	}
+
+	// Reload max_connect_line higher (2048) and verify previously rejected client CONNECT now succeeds,
+	// also on a connection that was accepted before the reload.
+	preAuth, preAuthBr := dial(clientAddr)
+	defer preAuth.Close()
+	reloadMaxConnectLine(2048)
+	require_Equal(t, sendConnectOn(preAuth, preAuthBr, 1500, 600, false), "PONG\r\n")
+
+	require_Equal(t, sendConnect(clientAddr, 1500, 600, false), "PONG\r\n")
+	require_Contains(t, sendConnect(clientAddr, 2200, 0, false), "maximum control line exceeded")
+
+	// Lowering it applies to connections accepted before the reload too.
+	preAuth2, preAuth2Br := dial(clientAddr)
+	defer preAuth2.Close()
+	reloadMaxConnectLine(1024)
+	require_Contains(t, sendConnectOn(preAuth2, preAuth2Br, 1500, 0, false), "maximum control line exceeded")
+}
+
+func TestClientSubscribeWildcardNotCoveredByAllow(t *testing.T) {
+	opts := &Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		Users: []*User{
+			{
+				Username: "subscriber", Password: "pw",
+				Permissions: &Permissions{Subscribe: &SubjectPermission{Allow: []string{"foo.*"}}},
+			},
+			{
+				Username: "publisher", Password: "pw",
+				Permissions: &Permissions{Publish: &SubjectPermission{Allow: []string{"foo.>"}}},
+			},
+		}}
+	s := RunServer(opts)
+	defer s.Shutdown()
+	url := s.ClientURL()
+
+	subscriber, err := nats.Connect(url, nats.UserInfo("subscriber", "pw"))
+	require_NoError(t, err)
+	defer subscriber.Close()
+
+	_, err = subscriber.SubscribeSync("foo.bar.baz")
+	require_NoError(t, err)
+
+	sub, err := subscriber.SubscribeSync("foo.>")
+	require_NoError(t, err)
+	require_NoError(t, subscriber.Flush())
+
+	pub, err := nats.Connect(url, nats.UserInfo("publisher", "pw"))
+	require_NoError(t, err)
+	defer pub.Close()
+
+	require_NoError(t, pub.Publish("foo.secret.audit.data", []byte("TOP-SECRET")))
+	require_NoError(t, pub.Flush())
+
+	_, err = sub.NextMsg(time.Second)
+	require_Error(t, err, nats.ErrTimeout)
+}
+
 func TestClientJWTRefreshPublishesUpdatedInfoBeforePong(t *testing.T) {
 	f := newJWTRefreshFixture(t, nil)
 	initial := f.claims(func(claims *jwt.UserClaims) { claims.Limits.Payload = 64 })
@@ -5270,7 +5652,7 @@ func TestClientJWTRefreshRejectsStalledSubscriptionDelivery(t *testing.T) {
 		stalls := atomic.LoadInt64(&target.stalls)
 		go func() {
 			defer close(done)
-			result <- producer.deliverMsg(false, previous, account, []byte("events"), nil, []byte("MSG events "+oldSID+" 5\r\n"), []byte("stale\r\n"), false)
+			result <- producer.deliverMsg(false, previous, account, []byte("events"), nil, []byte("MSG events "+oldSID+" 5\r\n"), []byte("stale\r\n"), false, true)
 			producer.flushClients(0)
 		}()
 		ownsStall := false
@@ -5499,7 +5881,7 @@ func TestClientJWTRefreshRejectsStaleSubscriptionDelivery(t *testing.T) {
 	require_True(t, previous != nil)
 	c.refresh(f.claims(nil))
 	require_True(t, previous.isClosed())
-	require_False(t, target.deliverMsg(false, previous, account, []byte("events"), nil, []byte("MSG events old 5\r\n"), []byte("stale\r\n"), false))
+	require_False(t, target.deliverMsg(false, previous, account, []byte("events"), nil, []byte("MSG events old 5\r\n"), []byte("stale\r\n"), false, true))
 	c.requireNoErrors(c.command("SUB events new\r\n"))
 	frames := c.command(jwtRefreshPublish("events", "marker"))
 	require_JWTRefreshMessage(t, frames, "new", "marker")

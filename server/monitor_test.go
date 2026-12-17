@@ -275,6 +275,166 @@ func TestMonitorVarzSubscriptionsResetProperly(t *testing.T) {
 	}
 }
 
+func TestMonitorVarzAlgorithms(t *testing.T) {
+	// An ML-DSA-44 operator with an Ed25519 signing key.
+	pqOp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	pqOpPub, err := pqOp.PublicKey()
+	require_NoError(t, err)
+	sk, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	skPub, err := sk.PublicKey()
+	require_NoError(t, err)
+	oc := jwt.NewOperatorClaims(pqOpPub)
+	oc.SigningKeys.Add(skPub)
+	pqOpJWT, err := oc.Encode(pqOp)
+	require_NoError(t, err)
+
+	// An Ed25519 operator: a v2 JWT, so its header algorithm is "ed25519-nkey".
+	// The v1 operator JWT in ojwt has the header algorithm "ed25519".
+	edOp, err := nkeys.CreateOperator()
+	require_NoError(t, err)
+	edOpPub, err := edOp.PublicKey()
+	require_NoError(t, err)
+	edOpJWT, err := jwt.NewOperatorClaims(edOpPub).Encode(edOp)
+	require_NoError(t, err)
+
+	// A strict ML-DSA-87 operator with an ML-DSA-44 signing key, listed after an ML-DSA-65 operator.
+	firstOp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA65)
+	require_NoError(t, err)
+	firstOpPub, err := firstOp.PublicKey()
+	require_NoError(t, err)
+	firstOpJWT, err := jwt.NewOperatorClaims(firstOpPub).Encode(firstOp)
+	require_NoError(t, err)
+	strictOp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA87)
+	require_NoError(t, err)
+	strictOpPub, err := strictOp.PublicKey()
+	require_NoError(t, err)
+	strictSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	strictSKPub, err := strictSK.PublicKey()
+	require_NoError(t, err)
+	oc = jwt.NewOperatorClaims(strictOpPub)
+	oc.StrictSigningKeyUsage = true
+	oc.SigningKeys.Add(strictSKPub)
+	strictOpJWT, err := oc.Encode(strictOp)
+	require_NoError(t, err)
+	strictOps := fmt.Sprintf("[%s, %s]", firstOpJWT, strictOpJWT)
+
+	for _, test := range []struct {
+		name     string
+		allowed  string // allowed_algorithms, unset when empty
+		operator string
+		err      string // the error starting the server, when it's rejected
+		// allowed_algorithms is shown as accepted, in the jwt library's spelling, and only when configured:
+		// "ed25519" also accepts v2 JWTs, so it brings "ed25519-nkey".
+		// key_algorithms names an Ed25519 key "ed25519", whichever JWT header algorithm it signs with.
+		wantAllowed, wantKeys string
+	}{
+		{name: "unset", wantKeys: "ed25519"},
+		{name: "ed25519", allowed: `["ed25519"]`, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519 in another case", allowed: `["ED25519"]`, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519-nkey", allowed: `["ed25519-nkey"]`, wantAllowed: "ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519-nkey in another case", allowed: `["Ed25519-NKEY"]`, wantAllowed: "ed25519-nkey", wantKeys: "ed25519"},
+		{name: "both ed25519 names", allowed: `["ed25519", "ed25519-nkey"]`, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519 in two cases", allowed: `["ed25519", "ED25519"]`, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ed25519-nkey in two cases", allowed: `["ed25519-nkey", "ED25519-NKEY"]`, wantAllowed: "ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ML-DSA only", allowed: `["ML-DSA-65"]`, wantAllowed: "ML-DSA-65", wantKeys: "ML-DSA-65"},
+		{name: "ML-DSA and ed25519", allowed: `["ML-DSA-87", "ed25519"]`, wantAllowed: "ML-DSA-87,ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "ML-DSA in another case", allowed: `["ml-dsa-44"]`, err: `unsupported algorithm "ml-dsa-44" in allowed_algorithms`},
+		{name: "ML-DSA operator", operator: pqOpJWT, wantKeys: "ML-DSA-44,ed25519"},
+		// Accounts of a strict operator are only accepted when its identity key's algorithm is allowed.
+		{name: "strict ML-DSA operator", operator: strictOps, wantKeys: "ML-DSA-44,ML-DSA-65,ML-DSA-87"},
+		{name: "ML-DSA operator, ML-DSA and ed25519", allowed: `["ML-DSA-44", "ed25519"]`, operator: pqOpJWT, wantAllowed: "ML-DSA-44,ed25519,ed25519-nkey", wantKeys: "ML-DSA-44,ed25519"},
+		{name: "v2 operator, ed25519", allowed: `["ed25519"]`, operator: edOpJWT, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "v2 operator, ed25519-nkey", allowed: `["ed25519-nkey"]`, operator: edOpJWT, wantAllowed: "ed25519-nkey", wantKeys: "ed25519"},
+		{name: "v1 operator, ed25519", allowed: `["ed25519"]`, operator: ojwt, wantAllowed: "ed25519,ed25519-nkey", wantKeys: "ed25519"},
+		{name: "v1 operator, ed25519-nkey", allowed: `["ed25519-nkey"]`, operator: ojwt, err: "disallowed JWT algorithm"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conf := "listen: 127.0.0.1:-1\n"
+			if test.allowed != _EMPTY_ {
+				conf += fmt.Sprintf("allowed_algorithms: %s\n", test.allowed)
+			}
+			if test.operator != _EMPTY_ {
+				conf += fmt.Sprintf("operator: %s\nresolver: MEM\n", test.operator)
+			}
+			opts, err := ProcessConfigFile(createConfFile(t, []byte(conf)))
+			if err == nil {
+				opts.NoLog, opts.NoSigs = true, true
+				var s *Server
+				if s, err = NewServer(opts); err == nil {
+					s.Start()
+					defer s.Shutdown()
+					v, err := s.Varz(nil)
+					require_NoError(t, err)
+					require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), test.wantAllowed)
+					require_Equal(t, strings.Join(v.KeyAlgorithms, ","), test.wantKeys)
+				}
+			}
+			if test.err == _EMPTY_ {
+				require_NoError(t, err)
+			} else {
+				require_Error(t, err)
+				require_Contains(t, err.Error(), test.err)
+			}
+		})
+	}
+
+	t.Run("reload", func(t *testing.T) {
+		conf := createConfFile(t, []byte(`
+			listen: 127.0.0.1:-1
+			allowed_algorithms: ["ED25519"]
+		`))
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+		v, err := s.Varz(nil)
+		require_NoError(t, err)
+		require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), "ed25519,ed25519-nkey")
+
+		changeCurrentConfigContentWithNewContent(t, conf, []byte(`
+			listen: 127.0.0.1:-1
+			allowed_algorithms: ["ed25519-nkey", "ML-DSA-65"]
+		`))
+		require_NoError(t, s.Reload())
+		v, err = s.Varz(nil)
+		require_NoError(t, err)
+		// Shown in the configured order, though a reload sorts list options to compare them.
+		require_Equal(t, strings.Join(v.AllowedAlgorithms, ","), "ed25519-nkey,ML-DSA-65")
+		require_Equal(t, strings.Join(s.getOpts().AllowedAlgorithms, ","), "ed25519-nkey,ML-DSA-65")
+		// The server's own key is kept through a reload.
+		require_Equal(t, strings.Join(v.KeyAlgorithms, ","), "ed25519")
+	})
+}
+
+// Must be run with -race.
+func TestMonitorVarzAllowedAlgorithmsReloadRace(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		allowed_algorithms: ["ed25519-nkey", "ML-DSA-65", "ML-DSA-44"]
+	`))
+	// Only the first reload sorts the unsorted list in place, so each round uses a new server.
+	for range 10 {
+		s, _ := RunServerWithConfig(conf)
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					s.Varz(nil)
+				}
+			}
+		})
+		require_NoError(t, s.ReloadOptions(s.getOpts().Clone()))
+		close(stop)
+		wg.Wait()
+		s.Shutdown()
+	}
+}
+
 // Must be run with -race.
 func TestMonitorVarzReloadRace(t *testing.T) {
 	resetPreviousHTTPConnections()
@@ -975,6 +1135,36 @@ func TestMonitorConnzOffsetOverflow(t *testing.T) {
 	// Both Offset and Limit at the max also overflows the sum.
 	_, err := s.Connz(&ConnzOptions{Offset: math.MaxInt64, Limit: math.MaxInt64})
 	require_NoError(t, err)
+}
+
+func TestMonitorConnzSortedPaging(t *testing.T) {
+	s := runMonitorServer()
+	defer s.Shutdown()
+
+	// All clients tie on these sort options.
+	clients := make([]*nats.Conn, 50)
+	for i := range clients {
+		clients[i] = createClientConnSubscribeAndPublish(t, s)
+		defer clients[i].Close()
+	}
+
+	url := fmt.Sprintf("http://127.0.0.1:%d/", s.MonitorAddr().Port)
+	for _, sortOpt := range []SortOpt{BySubs, ByPending, ByOutMsgs, ByInMsgs, ByOutBytes, ByInBytes} {
+		for mode := range 2 {
+			// Paging must return every connection exactly once.
+			seen := make(map[uint64]struct{})
+			for offset := 0; offset < 50; offset += 10 {
+				c := pollConnz(t, s, mode, fmt.Sprintf("%sconnz?sort=%s&offset=%d&limit=10", url, sortOpt, offset),
+					&ConnzOptions{Sort: sortOpt, Offset: offset, Limit: 10})
+				require_Equal(t, c.Total, 50)
+				require_Len(t, len(c.Conns), 10)
+				for _, ci := range c.Conns {
+					seen[ci.Cid] = struct{}{}
+				}
+			}
+			require_Len(t, len(seen), 50)
+		}
+	}
 }
 
 func TestMonitorConnzDefaultSorted(t *testing.T) {
@@ -1966,6 +2156,40 @@ func TestMonitorSubszMultiAccount(t *testing.T) {
 				t.Fatalf("Expected account information to be present and be 'A', got %q", sd.Account)
 			}
 		}
+	}
+}
+
+func TestMonitorSubszMultiAccountPaging(t *testing.T) {
+	s := runMonitorServer()
+	defer s.Shutdown()
+
+	ncA := createClientConnWithUserSubscribeAndPublish(t, s, "a", "a")
+	defer ncA.Close()
+	ncB := createClientConnWithUserSubscribeAndPublish(t, s, "b", "b")
+	defer ncB.Close()
+
+	for _, nc := range []*nats.Conn{ncA, ncB} {
+		for i := range 200 {
+			_, err := nc.Subscribe(fmt.Sprintf("foo.%d", i), func(m *nats.Msg) {})
+			require_NoError(t, err)
+		}
+		require_NoError(t, nc.Flush())
+	}
+
+	url := fmt.Sprintf("http://127.0.0.1:%d/", s.MonitorAddr().Port)
+	for mode := range 2 {
+		// Paging must return every subscription exactly once.
+		seen := make(map[SubDetail]struct{})
+		for offset := 0; offset < 400; offset += 100 {
+			sl := pollSubsz(t, s, mode, fmt.Sprintf("%ssubsz?subs=1&offset=%d&limit=100", url, offset),
+				&SubszOptions{Subscriptions: true, Offset: offset, Limit: 100})
+			require_Equal(t, sl.Total, 400)
+			require_Len(t, len(sl.Subs), 100)
+			for _, sd := range sl.Subs {
+				seen[sd] = struct{}{}
+			}
+		}
+		require_Len(t, len(seen), 400)
 	}
 }
 
@@ -4220,7 +4444,7 @@ func TestMonitorLeafz(t *testing.T) {
 	createAcc := func(t *testing.T) (*Account, string) {
 		t.Helper()
 		acc, akp := createAccount(sb)
-		kp, _ := nkeys.CreateUser()
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 		pub, _ := kp.PublicKey()
 		nuc := jwt.NewUserClaims(pub)
 		ujwt, err := nuc.Encode(akp)
@@ -4788,7 +5012,7 @@ func runMonitorServerWithOperator(t *testing.T, sysName, accName string) ([]*Ser
 func createUser(t *testing.T, accKp nkeys.KeyPair) (string, string) {
 	t.Helper()
 
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -5028,10 +5252,14 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 	require_NoError(t, err)
 	opk1, err := osk1.PublicKey()
 	require_NoError(t, err)
+	osk1ID, err := osk1.ID()
+	require_NoError(t, err)
 	// add a second signing key
 	osk2, err := nkeys.CreateOperator()
 	require_NoError(t, err)
 	opk2, err := osk2.PublicKey()
+	require_NoError(t, err)
+	osk2ID, err := osk2.ID()
 	require_NoError(t, err)
 	oc.SigningKeys.Add(opk1, opk2)
 	// set the system account
@@ -5068,7 +5296,7 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 	// create an user for account A, or we don't see
 	// the account in accountsz
 	createUser := func() (string, string) {
-		ukp, _ := nkeys.CreateUser()
+		ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 		seed, _ := ukp.Seed()
 		upub, _ := ukp.PublicKey()
 		uclaim := newJWTTestUserClaims()
@@ -5088,7 +5316,7 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 	data := readBody(t, fmt.Sprintf("http://127.0.0.1:%d%s?acc=%s", s.MonitorAddr().Port, AccountzPath, apk))
 	var ci Accountz
 	require_NoError(t, json.Unmarshal(data, &ci))
-	require_Equal(t, ci.Account.IssuerKey, opk1)
+	require_Equal(t, ci.Account.IssuerKey, osk1ID)
 
 	// now update the account
 	aJWT, err = ac.Encode(osk2)
@@ -5112,7 +5340,7 @@ func TestMonitorAccountzAccountIssuerUpdate(t *testing.T) {
 
 	data = readBody(t, fmt.Sprintf("http://127.0.0.1:%d%s?acc=%s", s.MonitorAddr().Port, AccountzPath, apk))
 	require_NoError(t, json.Unmarshal(data, &ci))
-	require_Equal(t, ci.Account.IssuerKey, opk2)
+	require_Equal(t, ci.Account.IssuerKey, osk2ID)
 }
 
 func TestMonitorAuthorizedUsers(t *testing.T) {
@@ -5180,7 +5408,7 @@ func TestMonitorAuthorizedUsers(t *testing.T) {
 	s = RunServer(opts)
 	defer s.Shutdown()
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(oKp)
@@ -5188,7 +5416,7 @@ func TestMonitorAuthorizedUsers(t *testing.T) {
 		t.Fatalf("Error generating account JWT: %v", err)
 	}
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
 	jwt, err := nuc.Encode(akp)
@@ -5218,13 +5446,13 @@ func testMonitorConnzJWTVisibility(t *testing.T, bearer bool) {
 	s := RunServer(opts)
 	defer s.Shutdown()
 
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(oKp)
 	require_NoError(t, err)
 
-	nkp, _ := nkeys.CreateUser()
+	nkp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	upub, _ := nkp.PublicKey()
 	nuc := jwt.NewUserClaims(upub)
 	nuc.BearerToken = bearer
@@ -6359,6 +6587,49 @@ func TestMonitorConnzOperatorModeFilterByUser(t *testing.T) {
 	}
 }
 
+func TestMonitorConnzTotalReflectsFilters(t *testing.T) {
+	s := runMonitorServerWithAccounts()
+	defer s.Shutdown()
+
+	ncA := createClientConnWithUserSubscribeAndPublish(t, s, "a", "a")
+	defer ncA.Close()
+	for i := 0; i < 3; i++ {
+		nc := createClientConnWithUserSubscribeAndPublish(t, s, "b", "b")
+		defer nc.Close()
+	}
+	ncSub := createClientConnWithUserSubscribeAndPublish(t, s, "b", "b")
+	defer ncSub.Close()
+	sub, err := ncSub.SubscribeSync("only.here")
+	require_NoError(t, err)
+	defer sub.Unsubscribe()
+	require_NoError(t, ncSub.Flush())
+
+	url := fmt.Sprintf("http://127.0.0.1:%d/", s.MonitorAddr().Port)
+	for _, tc := range []struct {
+		name     string
+		url      string
+		opts     *ConnzOptions
+		expected int
+	}{
+		{"user", "connz?user=a", &ConnzOptions{User: "a"}, 1},
+		{"user no match", "connz?user=nobody", &ConnzOptions{User: "nobody"}, 0},
+		{"user paged", "connz?user=b&limit=1", &ConnzOptions{User: "b", Limit: 1}, 4},
+		// filter_subject is not an HTTP query parameter, only via Connz()/system request.
+		{"filter subject", _EMPTY_, &ConnzOptions{Account: "B", FilterSubject: "only.here"}, 1},
+		{"account", "connz?acc=B", &ConnzOptions{Account: "B"}, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for mode := 0; mode < 2; mode++ {
+				if mode == 0 && tc.url == _EMPTY_ {
+					continue
+				}
+				c := pollConnz(t, s, mode, url+tc.url, tc.opts)
+				require_Equal(t, c.Total, tc.expected)
+			}
+		})
+	}
+}
+
 func TestMonitorConnzSortByRTT(t *testing.T) {
 	s := runMonitorServer()
 	defer s.Shutdown()
@@ -6426,7 +6697,7 @@ func TestMonitorConnzIncludesLeafnodes(t *testing.T) {
 	createAcc := func(t *testing.T) (*Account, string) {
 		t.Helper()
 		acc, akp := createAccount(sb)
-		kp, _ := nkeys.CreateUser()
+		kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 		pub, _ := kp.PublicKey()
 		nuc := jwt.NewUserClaims(pub)
 		ujwt, err := nuc.Encode(akp)
@@ -7113,4 +7384,306 @@ func TestConnzClosedSubsDetailNoSharedMutation(t *testing.T) {
 	if c.Conns[0].SubsDetail != nil {
 		t.Fatalf("Plain closed-conn query unexpectedly carried SubsDetail: %+v", c.Conns[0].SubsDetail)
 	}
+}
+
+// Returns a listener that is never accepted from, so that a leafnode remote
+// pointed at it can dial but never completes the connect process, and no other
+// process can take its port while the test runs.
+func monitorHealthzStalledRemoteURL(t *testing.T) *url.URL {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require_NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	u, err := url.Parse(fmt.Sprintf("nats://%s", ln.Addr()))
+	require_NoError(t, err)
+	return u
+}
+
+func TestMonitorHealthzLeafRemotes(t *testing.T) {
+	ho := DefaultOptions()
+	ho.Port = -1
+	ho.Cluster.Name = "hub"
+	ho.LeafNode.Host = "127.0.0.1"
+	ho.LeafNode.Port = -1
+	hub := RunServer(ho)
+	defer hub.Shutdown()
+
+	u, err := url.Parse(fmt.Sprintf("nats://127.0.0.1:%d", ho.LeafNode.Port))
+	require_NoError(t, err)
+
+	lo := DefaultOptions()
+	lo.Port = -1
+	lo.Cluster.Name = "leaf"
+	lo.HTTPHost = "127.0.0.1"
+	lo.HTTPPort = -1
+	lo.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{u}}}
+	leaf := RunServer(lo)
+	defer leaf.Shutdown()
+
+	addr := leaf.MonitorAddr().String()
+	get := func(query string) (int, HealthStatus) {
+		t.Helper()
+		resp, err := http.Get(fmt.Sprintf("http://%s/healthz%s", addr, query))
+		require_NoError(t, err)
+		defer resp.Body.Close()
+		var hs HealthStatus
+		require_NoError(t, json.NewDecoder(resp.Body).Decode(&hs))
+		return resp.StatusCode, hs
+	}
+	checkStatus := func(query string, expected int) {
+		t.Helper()
+		checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+			if code, hs := get(query); code != expected {
+				return fmt.Errorf("status %d, expected %d: %s", code, expected, hs.Error)
+			}
+			return nil
+		})
+	}
+
+	// Remote connects.
+	checkStatus("?leaf-remotes-connected=true", http.StatusOK)
+	code, hs := get("?leaf-remotes-connected=true&details=true")
+	require_Equal(t, code, http.StatusOK)
+	require_Equal(t, len(hs.Errors), 0)
+
+	// Drop the link and prevent it from coming back.
+	leaf.closeAndDisableLeafnodes()
+	checkStatus("?leaf-remotes-connected=true", http.StatusServiceUnavailable)
+	// Plain healthz is unaffected by the remote being down.
+	code, _ = get("")
+	require_Equal(t, code, http.StatusOK)
+	code, hs = get("?leaf-remotes-connected=true")
+	require_Equal(t, code, http.StatusServiceUnavailable)
+	require_True(t, strings.Contains(hs.Error, "is not connected"))
+	code, hs = get("?leaf-remotes-connected=true&details=true")
+	require_Equal(t, code, http.StatusServiceUnavailable)
+	require_Equal(t, len(hs.Errors), 1)
+	require_Equal(t, hs.Errors[0].Type, HealthzErrorConn)
+
+	// Allow it to reconnect.
+	leaf.reEnableLeafnodes()
+	checkStatus("?leaf-remotes-connected=true", http.StatusOK)
+}
+
+func TestMonitorHealthzExpiredTrustedOperator(t *testing.T) {
+	for _, withJS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("jetstream=%v", withJS), func(t *testing.T) {
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			opPub, _ := opKP.PublicKey()
+			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+			require_NoError(t, err)
+			sysPub, _ := sysKP.PublicKey()
+			sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opKP)
+			require_NoError(t, err)
+
+			js := _EMPTY_
+			if withJS {
+				js = fmt.Sprintf("jetstream: {store_dir: %q}", t.TempDir())
+			}
+			render := func(expires int64) []byte {
+				t.Helper()
+				oc := jwt.NewOperatorClaims(opPub)
+				oc.SystemAccount = sysPub
+				oc.Expires = expires
+				opJWT, err := oc.Encode(opKP)
+				require_NoError(t, err)
+				return fmt.Appendf(nil, `
+					listen: 127.0.0.1:-1
+					http: 127.0.0.1:-1
+					%s
+					operator: %q
+					system_account: %q
+					resolver: MEMORY
+					resolver_preload: {
+						%s: %q
+					}
+				`, js, opJWT, sysPub, sysPub, sysJWT)
+			}
+
+			exp := time.Now().Add(2 * time.Second).Unix()
+			conf := createConfFile(t, render(exp))
+			s, _ := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			get := func(query string) (int, HealthStatus) {
+				t.Helper()
+				resp, err := http.Get(fmt.Sprintf("http://%s/healthz%s", s.MonitorAddr(), query))
+				require_NoError(t, err)
+				defer resp.Body.Close()
+				var hs HealthStatus
+				require_NoError(t, json.NewDecoder(resp.Body).Decode(&hs))
+				return resp.StatusCode, hs
+			}
+			checkStatus := func(query string, expected int) {
+				t.Helper()
+				checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+					if code, hs := get(query); code != expected {
+						return fmt.Errorf("status %d, expected %d: %s", code, expected, hs.Error)
+					}
+					return nil
+				})
+			}
+			checkStatus(_EMPTY_, http.StatusOK)
+			checkStatus("?operators-valid=true", http.StatusOK)
+
+			// Once expired, only the opt-in check reports it.
+			for time.Now().Unix() <= exp {
+				time.Sleep(100 * time.Millisecond)
+			}
+			for _, query := range []string{"?operators-valid=true", "?operators-valid=true&js-server-only=true"} {
+				code, hs := get(query)
+				require_Equal(t, code, http.StatusServiceUnavailable)
+				require_Contains(t, hs.Error, "JWT expired at")
+			}
+			code, hs := get("?operators-valid=true&details=true")
+			require_Equal(t, code, http.StatusServiceUnavailable)
+			require_Equal(t, len(hs.Errors), 1)
+			require_Equal(t, hs.Errors[0].Type, HealthzErrorConn)
+			for _, query := range []string{_EMPTY_, "?js-server-only=true", "?js-enabled-only=true", "?js-meta-only=true"} {
+				code, _ = get(query)
+				require_Equal(t, code, http.StatusOK)
+			}
+
+			// Reloading a renewed operator recovers.
+			changeCurrentConfigContentWithNewContent(t, conf, render(0))
+			require_NoError(t, s.Reload())
+			code, _ = get("?operators-valid=true")
+			require_Equal(t, code, http.StatusOK)
+		})
+	}
+}
+
+func TestMonitorHealthzExpiredTrustedOperatorsReportsLastExpired(t *testing.T) {
+	now := time.Now()
+	op := func(name string, nbf, exp time.Duration) *jwt.OperatorClaims {
+		oc := jwt.NewOperatorClaims(name)
+		if nbf != 0 {
+			oc.NotBefore = now.Add(nbf).Unix()
+		}
+		if exp != 0 {
+			oc.Expires = now.Add(exp).Unix()
+		}
+		return oc
+	}
+	check := func(expected string, ops ...*jwt.OperatorClaims) {
+		t.Helper()
+		s := &Server{opts: &Options{TrustedOperators: ops}}
+		err := s.expiredTrustedOperatorsError()
+		if expected == _EMPTY_ {
+			require_NoError(t, err)
+			return
+		}
+		require_Error(t, err)
+		require_Contains(t, err.Error(), expected)
+	}
+	check(`"B" JWT expired at`, op("A", 0, -2*time.Hour), op("B", 0, -time.Hour), op("C", 0, -3*time.Hour))
+	check(`"B" JWT is not valid before`, op("A", 2*time.Hour, 0), op("B", time.Hour, 0))
+	check(`"A" JWT expired at`, op("A", 0, -time.Hour), op("B", time.Hour, 0))
+	check(_EMPTY_, op("A", 0, -time.Hour), op("B", 0, time.Hour))
+}
+
+func TestMonitorHealthzLeafRemotesMultipleAndDisabled(t *testing.T) {
+	// None of these remotes can complete a connection.
+	a, b, c := monitorHealthzStalledRemoteURL(t), monitorHealthzStalledRemoteURL(t), monitorHealthzStalledRemoteURL(t)
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		http: 127.0.0.1:-1
+		accounts {
+			A { users = [ { user: "a", pass: "p" } ] }
+			B { users = [ { user: "b", pass: "p" } ] }
+			C { users = [ { user: "c", pass: "p" } ] }
+		}
+		leafnodes {
+			remotes = [
+				{ url: "%s", account: "A" }
+				{ url: "%s", account: "B" }
+				{ url: "%s", account: "C", disabled: true }
+			]
+		}
+	`, a, b, c))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	hs := s.Healthz(&HealthzOptions{LeafRemotesConnected: true, Details: true})
+	require_Equal(t, hs.StatusCode, http.StatusServiceUnavailable)
+	require_Equal(t, hs.Status, "error")
+	// Both enabled remotes are reported, in a stable order, and the disabled one is not.
+	require_Equal(t, len(hs.Errors), 2)
+	require_True(t, strings.Contains(hs.Errors[0].Error, `account "A"`))
+	require_True(t, strings.Contains(hs.Errors[1].Error, `account "B"`))
+	for _, he := range hs.Errors {
+		require_Equal(t, he.Type, HealthzErrorConn)
+		require_False(t, strings.Contains(he.Error, `account "C"`))
+	}
+
+	// Without details, only the first error is returned.
+	hs = s.Healthz(&HealthzOptions{LeafRemotesConnected: true})
+	require_Equal(t, hs.StatusCode, http.StatusServiceUnavailable)
+	require_True(t, strings.Contains(hs.Error, `account "A"`))
+	require_False(t, strings.Contains(hs.Error, `account "B"`))
+	require_False(t, strings.Contains(hs.Error, `account "C"`))
+
+	// Same server without the option is healthy.
+	hs = s.Healthz(nil)
+	require_Equal(t, hs.StatusCode, http.StatusOK)
+}
+
+func TestMonitorHealthzLeafRemotesErrorDoesNotLeakSecrets(t *testing.T) {
+	u := monitorHealthzStalledRemoteURL(t)
+	creds := filepath.Join(t.TempDir(), "secret-creds-file.creds")
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		leafnodes {
+			remotes = [ { url: "nats://user:s3cr3tpass@%s", credentials: %q } ]
+		}
+	`, u.Host, creds))
+	// The credentials file does not need to be valid for the remote to be configured.
+	require_NoError(t, os.WriteFile(creds, []byte("x"), 0600))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	hs := s.Healthz(&HealthzOptions{LeafRemotesConnected: true})
+	require_Equal(t, hs.StatusCode, http.StatusServiceUnavailable)
+	for _, secret := range []string{"s3cr3tpass", "secret-creds-file", "credentials"} {
+		require_False(t, strings.Contains(hs.Error, secret))
+	}
+}
+
+func TestMonitorHealthzLeafRemotesSystemAccountRequest(t *testing.T) {
+	u := monitorHealthzStalledRemoteURL(t)
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		accounts {
+			A { users = [ { user: "a", pass: "p" } ] }
+			$SYS { users = [ { user: "admin", pass: "s3cr3t!" } ] }
+		}
+		leafnodes {
+			remotes = [ { url: "%s", account: "A" } ]
+		}
+	`, u))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, err := nats.Connect(s.ClientURL(), nats.UserInfo("admin", "s3cr3t!"))
+	require_NoError(t, err)
+	defer nc.Close()
+
+	request := func(payload string) HealthStatus {
+		t.Helper()
+		msg, err := nc.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.HEALTHZ", s.ID()), []byte(payload), 2*time.Second)
+		require_NoError(t, err)
+		var resp struct {
+			Data HealthStatus `json:"data"`
+		}
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		return resp.Data
+	}
+
+	hs := request(`{"leaf-remotes-connected":true}`)
+	require_Equal(t, hs.StatusCode, http.StatusServiceUnavailable)
+	require_True(t, strings.Contains(hs.Error, "is not connected"))
+
+	hs = request(`{}`)
+	require_Equal(t, hs.StatusCode, http.StatusOK)
 }

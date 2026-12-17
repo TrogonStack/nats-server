@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,7 +41,7 @@ import (
 
 func createAccount(s *Server) (*Account, nkeys.KeyPair) {
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	jwt, _ := nac.Encode(okp)
@@ -54,7 +55,7 @@ func createAccount(s *Server) (*Account, nkeys.KeyPair) {
 
 func createUserCredsEx(t *testing.T, nuc *jwt.UserClaims, akp nkeys.KeyPair) nats.Option {
 	t.Helper()
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
 	nuc.Subject, _ = kp.PublicKey()
 	ujwt, err := nuc.Encode(akp)
 	if err != nil {
@@ -97,7 +98,7 @@ func runTrustedCluster(t *testing.T) (*Server, *Options, *Server, *Options, nkey
 	// NOTE: This can NOT be shared directly between servers.
 	// Set via server options.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	jwt, _ := nac.Encode(okp)
@@ -141,7 +142,7 @@ func runTrustedGateways(t *testing.T) (*Server, *Options, *Server, *Options, nke
 	// NOTE: This can NOT be shared directly between servers.
 	// Set via server options.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	jwt, _ := nac.Encode(okp)
@@ -468,7 +469,7 @@ func TestSystemAccountingWithLeafNodes(t *testing.T) {
 	defer sub.Unsubscribe()
 	ncs.Flush()
 
-	kp, _ := nkeys.CreateUser()
+	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp2.Algorithm())
 	pub, _ := kp.PublicKey()
 	nuc := jwt.NewUserClaims(pub)
 	ujwt, err := nuc.Encode(akp2)
@@ -749,7 +750,7 @@ func TestSystemAccountConnectionUpdatesStopAfterNoLocal(t *testing.T) {
 
 	// Normal Account
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	nac.Limits.Conn = 4 // Limit to 4 connections.
@@ -854,7 +855,7 @@ func TestSystemAccountConnectionLimits(t *testing.T) {
 
 	// Let's create a user account.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	nac.Limits.Conn = 4 // Limit to 4 connections.
@@ -891,13 +892,13 @@ func TestSystemAccountConnectionLimits(t *testing.T) {
 func TestBadAccountUpdate(t *testing.T) {
 	sa, _ := runTrustedServer(t)
 	defer sa.Shutdown()
-	akp1, _ := nkeys.CreateAccount()
+	akp1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	pub, _ := akp1.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	ajwt1, err := nac.Encode(oKp)
 	require_NoError(t, err)
 	addAccountToMemResolver(sa, pub, ajwt1)
-	akp2, _ := nkeys.CreateAccount()
+	akp2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	pub2, _ := akp2.PublicKey()
 	nac.Subject = pub2 // maliciously use a different subject but pretend to remain pub
 	ajwt2, err := nac.Encode(oKp)
@@ -983,7 +984,7 @@ func TestSystemAccountConnectionLimitsServersStaggered(t *testing.T) {
 
 	// Let's create a user account.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	nac.Limits.Conn = 4 // Limit to 4 connections.
@@ -1033,7 +1034,7 @@ func TestSystemAccountConnectionLimitsServerShutdownGraceful(t *testing.T) {
 
 	// Let's create a user account.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	nac.Limits.Conn = 10 // Limit to 10 connections.
@@ -1086,7 +1087,7 @@ func TestSystemAccountConnectionLimitsServerShutdownForced(t *testing.T) {
 
 	// Let's create a user account.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	nac.Limits.Conn = 20 // Limit to 20 connections.
@@ -1142,7 +1143,7 @@ func TestSystemAccountConnectionLimitsServerShutdownForced(t *testing.T) {
 func TestSystemAccountFromConfig(t *testing.T) {
 	kp, _ := nkeys.FromSeed(oSeed)
 	opub, _ := kp.PublicKey()
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, kp.Algorithm())
 	apub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(apub)
 	ajwt, err := nac.Encode(kp)
@@ -1181,7 +1182,7 @@ func TestAccountClaimsUpdates(t *testing.T) {
 
 		// Let's create a normal account with limits we can update.
 		okp, _ := nkeys.FromSeed(oSeed)
-		akp, _ := nkeys.CreateAccount()
+		akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 		pub, _ := akp.PublicKey()
 		nac := jwt.NewAccountClaims(pub)
 		nac.Limits.Conn = 4
@@ -1368,7 +1369,7 @@ func TestAccountReqInfo(t *testing.T) {
 	sacc, sakp := createAccount(s)
 	s.setSystemAccount(sacc)
 	// Let's create an account with service export.
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	pub1, _ := akp.PublicKey()
 	nac1 := jwt.NewAccountClaims(pub1)
 	nac1.Exports.Add(&jwt.Export{Subject: "req.*", Type: jwt.Service})
@@ -1377,7 +1378,7 @@ func TestAccountReqInfo(t *testing.T) {
 	s.LookupAccount(pub1)
 	info1 := fmt.Sprintf(accDirectReqSubj, pub1, "INFO")
 	// Now add an account with service imports.
-	akp2, _ := nkeys.CreateAccount()
+	akp2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	pub2, _ := akp2.PublicKey()
 	nac2 := jwt.NewAccountClaims(pub2)
 	nac2.Imports.Add(&jwt.Import{Account: pub1, Subject: "req.1", Type: jwt.Service})
@@ -1488,7 +1489,7 @@ func TestAccountClaimsUpdatesWithServiceImports(t *testing.T) {
 	okp, _ := nkeys.FromSeed(oSeed)
 
 	// Let's create an account with service export.
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	nac.Exports.Add(&jwt.Export{Subject: "req.*", Type: jwt.Service})
@@ -1497,7 +1498,7 @@ func TestAccountClaimsUpdatesWithServiceImports(t *testing.T) {
 	s.LookupAccount(pub)
 
 	// Now add an account with multiple service imports.
-	akp2, _ := nkeys.CreateAccount()
+	akp2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub2, _ := akp2.PublicKey()
 	nac2 := jwt.NewAccountClaims(pub2)
 	nac2.Imports.Add(&jwt.Import{Account: pub, Subject: "req.1", Type: jwt.Service})
@@ -1544,7 +1545,7 @@ func TestAccountConnsLimitExceededAfterUpdate(t *testing.T) {
 
 	// Let's create a normal  account with limits we can update.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	nac.Limits.Conn = 10
@@ -1593,7 +1594,7 @@ func TestAccountConnsLimitExceededAfterUpdateDisconnectNewOnly(t *testing.T) {
 
 	// Let's create a normal  account with limits we can update.
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	nac.Limits.Conn = 10
@@ -3263,7 +3264,7 @@ func TestConnectionUpdatesTimerProperlySet(t *testing.T) {
 
 	// Normal Account
 	okp, _ := nkeys.FromSeed(oSeed)
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
 	pub, _ := akp.PublicKey()
 	nac := jwt.NewAccountClaims(pub)
 	nac.Limits.Conn = 10 // set any limit...
@@ -4203,6 +4204,38 @@ func TestSendInternalAccountMsgWithReplyDoesNotMutateHeaderSlice(t *testing.T) {
 	}
 }
 
+func TestInternalSendLoopNoEmptyReplyInMsgHeader(t *testing.T) {
+	s := RunServer(DefaultOptions())
+	defer s.Shutdown()
+
+	c, cr, _ := newClientForServer(s)
+	defer c.close()
+
+	c.parseAsync("CONNECT {\"verbose\":false,\"headers\":true}\r\nSUB foo 1\r\nPING\r\n")
+	l, err := cr.ReadString('\n')
+	require_NoError(t, err)
+	require_Equal(t, l, "PONG\r\n")
+
+	hdr := []byte("NATS/1.0\r\nFoo: bar\r\n\r\n")
+	for _, test := range []struct {
+		name     string
+		hdr      []byte
+		expected string
+	}{
+		{"MSG", nil, "MSG foo 1 5\r\n"},
+		{"HMSG", hdr, fmt.Sprintf("HMSG foo 1 %d %d\r\n", len(hdr), len(hdr)+5)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require_NoError(t, s.sendInternalAccountMsgWithReply(s.globalAccount(), "foo", _EMPTY_, test.hdr, "hello", false))
+			l, err := cr.ReadString('\n')
+			require_NoError(t, err)
+			_, err = cr.Discard(len(test.hdr) + len("hello\r\n"))
+			require_NoError(t, err)
+			require_Equal(t, l, test.expected)
+		})
+	}
+}
+
 func TestEventsResetChSendNoPanicAfterShutdownEventing(t *testing.T) {
 	s := RunServer(DefaultOptions())
 	defer s.Shutdown()
@@ -4300,5 +4333,76 @@ func TestEventsRemoteLatencyUpdateNilLatency(t *testing.T) {
 
 	if recovered != nil {
 		t.Fatalf("remoteLatencyUpdate panicked on nil si.latency: %v", recovered)
+	}
+}
+
+// runServerWithAccounts runs a server with a system account and n other accounts,
+// each with one user named "u<i>" with the password "p".
+func runServerWithAccounts(b testing.TB, n int) *Server {
+	b.Helper()
+	var conf strings.Builder
+	conf.WriteString("host: 127.0.0.1\nport: -1\nsystem_account: SYS\naccounts: {\n  SYS: {users: [{user: s, password: s}]}\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&conf, "  A%d: {users: [{user: u%d, password: p}]}\n", i, i)
+	}
+	conf.WriteString("}\n")
+	s, _ := RunServerWithConfig(createConfFile(b, []byte(conf.String())))
+	return s
+}
+
+// benchConnectClose connects, authenticates and closes clients from many
+// goroutines, each as the user "u<i>" of one of the given number of accounts.
+// The clients are in memory (net.Pipe), so a long run does not use up the
+// ephemeral ports, but they go through the same CONNECT, authentication and
+// account registration as any other client. Besides the time per connection,
+// it reports the median and 99th percentile of the time from CONNECT to PONG.
+func benchConnectClose(b *testing.B, s *Server, accounts int) {
+	var (
+		next atomic.Uint32
+		mu   sync.Mutex
+		lats []time.Duration
+	)
+	b.SetParallelism(4)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		user := fmt.Sprintf("u%d", int(next.Add(1)-1)%accounts)
+		connect := []byte(fmt.Sprintf("CONNECT {\"user\":%q,\"pass\":\"p\"}\r\nPING\r\n", user))
+		var local []time.Duration
+		defer func() {
+			mu.Lock()
+			lats = append(lats, local...)
+			mu.Unlock()
+		}()
+		for pb.Next() {
+			c, cr, _ := newClientForServer(s)
+			start := time.Now()
+			if err := c.parse(connect); err != nil {
+				b.Errorf("Error on connect: %v", err)
+				return
+			}
+			if l, err := cr.ReadString('\n'); err != nil || l != "PONG\r\n" {
+				b.Errorf("Expected PONG, got %q, %v", l, err)
+				return
+			}
+			local = append(local, time.Since(start))
+			c.close()
+		}
+	})
+	b.StopTimer()
+	if len(lats) > 0 {
+		slices.Sort(lats)
+		b.ReportMetric(float64(lats[len(lats)/2].Nanoseconds()), "p50-ns/connect")
+		b.ReportMetric(float64(lats[len(lats)*99/100].Nanoseconds()), "p99-ns/connect")
+	}
+}
+
+func BenchmarkConnectCloseParallel(b *testing.B) {
+	for _, accounts := range []int{1, 16} {
+		b.Run(fmt.Sprintf("accounts=%d", accounts), func(b *testing.B) {
+			s := runServerWithAccounts(b, accounts)
+			defer s.Shutdown()
+			benchConnectClose(b, s, accounts)
+		})
 	}
 }

@@ -38,14 +38,15 @@ import (
 
 func checkOptionsEqual(t *testing.T, golden, opts *Options) {
 	t.Helper()
-	// Clone them so we can remove private fields that we don't
-	// want to be compared.
-	goldenClone := golden.Clone()
-	goldenClone.inConfig, goldenClone.inCmdLine = nil, nil
-	optsClone := opts.Clone()
-	optsClone.inConfig, optsClone.inCmdLine = nil, nil
-	if !reflect.DeepEqual(goldenClone, optsClone) {
-		t.Fatalf("Options are incorrect.\nexpected: %+v\ngot: %+v", goldenClone, optsClone)
+	// Copy them so we can remove private fields that we don't
+	// want to be compared, Clone would reset a derived MaxConnectLine.
+	goldenCopy, optsCopy := *golden, *opts
+	goldenCopy.inConfig, goldenCopy.inCmdLine = nil, nil
+	goldenCopy.maxConnectLineDerived = false
+	optsCopy.inConfig, optsCopy.inCmdLine = nil, nil
+	optsCopy.maxConnectLineDerived = false
+	if !reflect.DeepEqual(&goldenCopy, &optsCopy) {
+		t.Fatalf("Options are incorrect.\nexpected: %+v\ngot: %+v", &goldenCopy, &optsCopy)
 	}
 }
 
@@ -60,6 +61,7 @@ func TestDefaultOptions(t *testing.T) {
 		TLSTimeout:          float64(TLS_TIMEOUT) / float64(time.Second),
 		AuthTimeout:         float64(AUTH_TIMEOUT) / float64(time.Second),
 		MaxControlLine:      MAX_CONTROL_LINE_SIZE,
+		MaxConnectLine:      MAX_CONTROL_LINE_SIZE,
 		MaxPayload:          MAX_PAYLOAD_SIZE,
 		MaxPending:          MAX_PENDING_SIZE,
 		WriteDeadline:       DEFAULT_FLUSH_DEADLINE,
@@ -967,6 +969,20 @@ func TestTlsPinnedCertificates(t *testing.T) {
 	check(opts.Websocket.TLSPinnedCerts)
 }
 
+func TestTlsVerifyClientCertsIfGiven(t *testing.T) {
+	confFileName := createConfFile(t, []byte(`
+	tls {
+		cert_file: "./configs/certs/server.pem"
+		key_file: "./configs/certs/key.pem"
+		verify: optional
+	}
+	`))
+	opts, err := ProcessConfigFile(confFileName)
+	require_NoError(t, err)
+	require_NotNil(t, opts.TLSConfig)
+	require_Equal(t, opts.TLSConfig.ClientAuth, tls.VerifyClientCertIfGiven)
+}
+
 func TestNkeyUsersDefaultPermissionsConfig(t *testing.T) {
 	confFileName := createConfFile(t, []byte(`
 	authorization {
@@ -1597,6 +1613,21 @@ func TestConfigureOptions(t *testing.T) {
 	if !reflect.DeepEqual(opts.TLSConfig.CipherSuites, defaultCipherSuites()) {
 		t.Fatalf("Default ciphers not set, expected %v, got %v", defaultCipherSuites(), opts.TLSConfig.CipherSuites)
 	}
+
+	// Checking the config validates the options, not just the syntax.
+	mustNotFail([]string{"-t", "-c", "./configs/test.conf"})
+	conf := createConfFile(t, []byte("max_payload: 2MB\nmax_pending: 1MB\n"))
+	expectToFail([]string{"-t", "-c", conf}, "cannot be higher than max_pending")
+	// Command line flags are applied before validating.
+	expectToFail([]string{"-t", "-c", "./configs/test.conf", "-n", "a b"}, "server name cannot contain spaces")
+
+	// Checking whether a server running with the current config can reload a config file.
+	cur := createConfFile(t, []byte("port: -1\n"))
+	mustNotFail([]string{"-t", "-c", cur, "--test_reload", createConfFile(t, []byte("port: -1\ndebug: true\n"))})
+	expectToFail([]string{"-t", "-c", cur, "--test_reload", createConfFile(t, []byte("port: 4333\n"))}, "config reload not supported for Port")
+	// Command line flags apply to both, like they would for the running server.
+	mustNotFail([]string{"-t", "-c", cur, "-p", "4333", "--test_reload", createConfFile(t, []byte("port: 5555\n"))})
+	expectToFail([]string{"-c", cur, "--test_reload", cur}, "can only be used together with -t")
 }
 
 func TestClusterPermissionsConfig(t *testing.T) {
@@ -3347,7 +3378,7 @@ func TestResolverPinnedAccountsFail(t *testing.T) {
 	srv, err := NewServer(LoadConfig(conf))
 	defer srv.Shutdown()
 	require_Error(t, err)
-	require_Contains(t, err.Error(), " is not a valid public account nkey")
+	require_Contains(t, err.Error(), " is not a valid account ID")
 
 	conf = createConfFile(t, []byte(fmt.Sprintf(cfgFmt, ojwt, "1, x")))
 	_, err = ProcessConfigFile(conf)
@@ -4778,4 +4809,40 @@ func TestOptionsRemoteLeafNodeName(t *testing.T) {
 	r1 := &RemoteLeafOpts{URLs: []*url.URL{u1}, LocalAccount: "A", Credentials: "creds"}
 	r2 := &RemoteLeafOpts{URLs: []*url.URL{u1}, LocalAccount: `A", credentials="creds`}
 	require_False(t, r1.name() == r2.name())
+}
+
+func TestOCSPConfigAllowedClockSkew(t *testing.T) {
+	for _, test := range []struct {
+		value string
+		skew  time.Duration
+		err   string
+	}{
+		{`"10s"`, 10 * time.Second, _EMPTY_},
+		{`10`, 10 * time.Second, _EMPTY_},
+		{`0`, 0, _EMPTY_},
+		{`"0s"`, 0, _EMPTY_},
+		{`"5m"`, 5 * time.Minute, _EMPTY_},
+		{`"6m"`, 0, "not between"},
+		{`-1`, 0, "not between"},
+		{`1m`, 0, "not between"}, // Unquoted, parsed as a size.
+		{`1.5`, 0, "unsupported type"},
+		{`"abc"`, 0, "invalid duration"},
+	} {
+		t.Run(test.value, func(t *testing.T) {
+			opts := &Options{}
+			err := opts.ProcessConfigString(fmt.Sprintf("ocsp { mode: always, allowed_clockskew: %s }", test.value))
+			if test.err != _EMPTY_ {
+				require_Error(t, err)
+				require_Contains(t, err.Error(), test.err)
+				return
+			}
+			require_NoError(t, err)
+			require_NotNil(t, opts.OCSPConfig.AllowedClockSkew)
+			require_Equal(t, *opts.OCSPConfig.AllowedClockSkew, test.skew)
+		})
+	}
+
+	opts := &Options{}
+	require_NoError(t, opts.ProcessConfigString("ocsp { mode: always }"))
+	require_True(t, opts.OCSPConfig.AllowedClockSkew == nil)
 }

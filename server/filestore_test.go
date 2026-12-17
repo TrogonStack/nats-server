@@ -46,6 +46,7 @@ import (
 	"unsafe"
 
 	"github.com/klauspost/compress/s2"
+	"github.com/minio/highwayhash"
 	"github.com/nats-io/nats-server/v2/server/ats"
 	"github.com/nats-io/nats-server/v2/server/avl"
 	"github.com/nats-io/nats-server/v2/server/gsl"
@@ -1021,6 +1022,53 @@ func TestFileStoreCompactMsgCountBug(t *testing.T) {
 	})
 }
 
+func TestFileStoreRemoveWholeBlocksPerSubjectTotals(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fcfg.BlockSize = 4 * fileStoreMsgSize("foo", nil, []byte("Hello World"))
+		fs, err := newFileStoreWithCreated(fcfg, StreamConfig{Name: "zzz", Subjects: []string{"*"}, Storage: FileStorage}, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		for range 8 {
+			_, _, err = fs.StoreMsg("foo", nil, []byte("Hello World"), 0)
+			require_NoError(t, err)
+			_, _, err = fs.StoreMsg("bar", nil, []byte("Hello World"), 0)
+			require_NoError(t, err)
+		}
+		fs.mu.RLock()
+		require_Len(t, len(fs.blks), 4)
+		fs.mu.RUnlock()
+
+		// Removes the first two blocks entirely.
+		n, err := fs.Compact(9)
+		require_NoError(t, err)
+		require_Equal(t, n, 8)
+		totals := fs.SubjectsTotals("*")
+		require_Len(t, len(totals), 2)
+		require_Equal(t, totals["foo"], 4)
+		require_Equal(t, totals["bar"], 4)
+
+		// Removes the third block entirely.
+		fs.mu.Lock()
+		err = fs.removeMsgsInRange(9, 12, true, nil)
+		fs.mu.Unlock()
+		require_NoError(t, err)
+		totals = fs.SubjectsTotals("*")
+		require_Len(t, len(totals), 2)
+		require_Equal(t, totals["foo"], 2)
+		require_Equal(t, totals["bar"], 2)
+
+		// Removing more than the subject's total removes the subject.
+		fs.mu.Lock()
+		require_Equal(t, fs.removePerSubject("foo", 1), 1)
+		require_Equal(t, fs.removePerSubject("foo", 5), 0)
+		_, ok := fs.psim.Find([]byte("foo"))
+		require_False(t, ok)
+		require_Equal(t, fs.tsl, len("bar"))
+		fs.mu.Unlock()
+	})
+}
+
 func TestFileStoreCompactPerf(t *testing.T) {
 	t.SkipNow()
 
@@ -1206,6 +1254,79 @@ func TestFileStoreStreamTruncateDeletedSequence(t *testing.T) {
 	})
 }
 
+func TestFileStoreStreamTruncateKeepsPriorTombstones(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		before   int
+		remove   []uint64
+		after    int
+		truncate uint64
+	}{
+		{"AtLastRemoved", 3, []uint64{1, 3}, 0, 3},
+		{"BelowLast", 3, []uint64{1}, 0, 2},
+		{"TombstoneKeptInBlock", 2, []uint64{1}, 2, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+				created := time.Now()
+
+				fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				storeMsgs := func(n int) {
+					for range n {
+						_, _, err := fs.StoreMsg("foo", nil, []byte("ok"), 0)
+						require_NoError(t, err)
+					}
+				}
+
+				// The tombstones are stored after the messages stored before.
+				storeMsgs(test.before)
+				for _, seq := range test.remove {
+					removed, err := fs.RemoveMsg(seq)
+					require_NoError(t, err)
+					require_True(t, removed)
+				}
+				storeMsgs(test.after)
+
+				// The block is cut after the last message up to the truncated sequence.
+				// Tombstones stored after it are lost, the ones before it are kept in the block.
+				require_NoError(t, fs.Truncate(test.truncate))
+				expected := fs.State()
+				require_Equal(t, expected.Msgs, test.truncate-uint64(len(test.remove)))
+				require_Equal(t, expected.FirstSeq, 2)
+				require_Equal(t, expected.LastSeq, test.truncate)
+
+				// Only the lost tombstones are stored again, the kept ones must not be duplicated.
+				var tombs []uint64
+				fs.mu.RLock()
+				for _, mb := range fs.blks {
+					for _, tomb := range mb.tombs() {
+						tombs = append(tombs, tomb.seq)
+					}
+				}
+				fs.mu.RUnlock()
+				slices.Sort(tombs)
+				for i := 1; i < len(tombs); i++ {
+					require_NotEqual(t, tombs[i], tombs[i-1])
+				}
+
+				// Recover without index.db to verify the first message stays removed.
+				require_NoError(t, fs.Stop())
+				require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+				fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+				if state := fs.State(); !reflect.DeepEqual(state, expected) {
+					t.Fatalf("Expected state\n of %+v, \ngot %+v without index.db state", expected, state)
+				}
+			})
+		})
+	}
+}
+
 func TestFileStoreStreamTruncateDeletedWithCompactedPrefix(t *testing.T) {
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		fcfg.BlockSize = 120
@@ -1356,6 +1477,123 @@ func TestFileStoreRemoveOutOfOrderRecovery(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestFileStoreRecoveryErrorDoesNotPanic(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		cfg      StreamConfig
+		wantMsgs uint64
+	}{
+		{name: "MaxAge", cfg: StreamConfig{MaxAge: time.Minute}},
+		{name: "MaxMsgs", cfg: StreamConfig{MaxMsgs: 1}, wantMsgs: 1},
+		{name: "MaxBytes", cfg: StreamConfig{MaxBytes: 1}},
+		{name: "MaxMsgsPerSubject", cfg: StreamConfig{MaxMsgsPer: 1}, wantMsgs: 1},
+		{name: "PerMessageState", cfg: StreamConfig{Sources: []*StreamSource{{Name: "SOURCE"}}}, wantMsgs: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fcfg := FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 64}
+			cfg := StreamConfig{Name: "TEST", Storage: FileStorage}
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			ts := time.Now().Add(-time.Hour).UnixNano()
+			for seq := uint64(1); seq <= 2; seq++ {
+				require_NoError(t, fs.StoreRawMsg("foo", nil, bytes.Repeat([]byte("A"), 64), seq, ts, 0, false))
+			}
+			require_Equal(t, fs.numMsgBlocks(), 2)
+			blockPath := fs.getFirstBlock().mfn
+			require_NoError(t, fs.Stop())
+
+			original, err := os.ReadFile(blockPath)
+			require_NoError(t, err)
+			// Keep the stream index and last block intact so recovery reaches the unreadable block.
+			meta := CompressionInfo{Algorithm: S2Compression, OriginalSize: uint64(len(original))}
+			require_NoError(t, os.WriteFile(blockPath, meta.MarshalMetadata(), defaultFilePerms))
+
+			cfg = test.cfg
+			cfg.Name, cfg.Storage = "TEST", FileStorage
+			recovered, err := newFileStore(fcfg, cfg)
+			if recovered != nil {
+				defer recovered.Stop()
+			}
+			require_Error(t, err, errors.New("compressed buffer is too short"))
+			require_True(t, recovered == nil)
+
+			require_NoError(t, os.WriteFile(blockPath, original, defaultFilePerms))
+			recovered, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer recovered.Stop()
+			require_Equal(t, recovered.State().Msgs, test.wantMsgs)
+		})
+	}
+}
+
+func TestFileStoreRecoveryErrorStopsAgeCheck(t *testing.T) {
+	fcfg := FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 64}
+	cfg := StreamConfig{Name: "TEST", Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+	for seq := uint64(1); seq <= 2; seq++ {
+		require_NoError(t, fs.StoreRawMsg("foo", nil, bytes.Repeat([]byte("A"), 64), seq, time.Now().UnixNano(), 0, false))
+	}
+	require_Equal(t, fs.numMsgBlocks(), 2)
+	blockPath, lastBlockPath := fs.getFirstBlock().mfn, fs.lmb.mfn
+	require_NoError(t, fs.Stop())
+	original := make(map[string][]byte)
+	for _, path := range []string{blockPath, lastBlockPath, filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)} {
+		data, err := os.ReadFile(path)
+		require_NoError(t, err)
+		original[path] = data
+	}
+	meta := CompressionInfo{Algorithm: S2Compression, OriginalSize: uint64(len(original[blockPath]))}
+	require_NoError(t, os.WriteFile(blockPath, meta.MarshalMetadata(), defaultFilePerms))
+
+	const maxAge = time.Second
+	cfg.MaxAge, cfg.MaxMsgsPer = maxAge, 1
+	recovered, err := newFileStore(fcfg, cfg)
+	require_Error(t, err, errors.New("compressed buffer is too short"))
+	require_True(t, recovered == nil)
+	indexPath := filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)
+	index, err := os.ReadFile(indexPath)
+	require_NoError(t, err)
+	require_True(t, bytes.Equal(index, original[indexPath]))
+
+	require_NoError(t, os.WriteFile(blockPath, original[blockPath], defaultFilePerms))
+	cfg.MaxAge, cfg.MaxMsgsPer = 0, 0
+	recovered, err = newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer recovered.Stop()
+	// Allow the failed store's age timer to fire after the repaired store is open.
+	time.Sleep(2 * maxAge)
+	for _, path := range []string{blockPath, lastBlockPath} {
+		data, err := os.ReadFile(path)
+		require_NoError(t, err)
+		require_True(t, bytes.Equal(data, original[path]))
+	}
+	require_Equal(t, recovered.State().Msgs, 2)
+}
+
+func TestFileStoreClosedAgeCheck(t *testing.T) {
+	fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, StreamConfig{
+		Name: "TEST", Storage: FileStorage, MaxAge: time.Hour,
+	})
+	require_NoError(t, err)
+	defer fs.Stop()
+	_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+	require_NoError(t, err)
+	require_NoError(t, fs.Stop())
+
+	// A timer callback may already be queued when Stop cancels the timer.
+	fs.expireMsgs()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	defer fs.cancelAgeChk()
+	require_True(t, fs.ageChk == nil)
+	fs.resetAgeChk(0)
+	require_True(t, fs.ageChk == nil)
 }
 
 func TestFileStoreAgeLimitRecovery(t *testing.T) {
@@ -1688,6 +1926,48 @@ func TestFileStoreMeta(t *testing.T) {
 	if mychecksum != string(checksum) {
 		t.Fatalf("Checksums do not match, got %q vs %q", mychecksum, checksum)
 	}
+
+	// A missing or mismatched checksum must be rewritten when opened again.
+	skey, okey := sha256.Sum256([]byte(mconfig.Name)), sha256.Sum256([]byte(mconfig.Name+"/"+oname))
+	for _, corrupt := range []func(sum string){
+		func(sum string) { require_NoError(t, os.Remove(sum)) },
+		func(sum string) { require_NoError(t, os.WriteFile(sum, []byte("bad"), defaultFilePerms)) },
+	} {
+		require_NoError(t, obs.Stop())
+		fs.Stop()
+		corrupt(metasum)
+		corrupt(ometasum)
+
+		fs, err = newFileStore(fcfg, mconfig)
+		require_NoError(t, err)
+		obs, err = fs.ConsumerStore(oname, time.Time{}, &oconfig)
+		require_NoError(t, err)
+		match, err := metaFilesMatch(metafile, metasum, skey[:])
+		require_NoError(t, err)
+		require_True(t, match)
+		match, err = metaFilesMatch(ometafile, ometasum, okey[:])
+		require_NoError(t, err)
+		require_True(t, match)
+	}
+
+	// A plaintext consumer with a mismatched checksum must keep its state when converted to encrypted.
+	require_NoError(t, obs.UpdateDelivered(1, 1, 1, time.Now().UnixNano()))
+	state, err := obs.State()
+	require_NoError(t, err)
+	require_NoError(t, obs.Stop())
+	fs.Stop()
+	require_NoError(t, os.WriteFile(ometasum, []byte("bad"), defaultFilePerms))
+
+	fcfg.Cipher = AES
+	fs, err = newFileStoreWithCreated(fcfg, mconfig, time.Now(), prf(&fcfg), nil)
+	require_NoError(t, err)
+	obs, err = fs.ConsumerStore(oname, time.Time{}, &oconfig)
+	require_NoError(t, err)
+	nstate, err := obs.State()
+	require_NoError(t, err)
+	require_Equal(t, nstate.Delivered, state.Delivered)
+	require_NoError(t, obs.Stop())
+	fs.Stop()
 }
 
 func TestFileStoreWriteAndReadSameBlock(t *testing.T) {
@@ -2125,6 +2405,231 @@ func TestFileStoreInvalidIndexesRebuilt(t *testing.T) {
 		sm, _, err := mb.fetchMsg(1, nil)
 		require_NoError(t, err)
 		require_Equal(t, sm.seq, 1)
+	})
+}
+
+func TestFileStoreRebuildStateRewritesCompressedBlock(t *testing.T) {
+	for _, test := range []struct {
+		title string
+		bad   int // Index of the corrupt record.
+		lost  []uint64
+	}{
+		{title: "Second", bad: 1, lost: []uint64{2, 3}},
+		// No record is left, so the block is written empty.
+		{title: "First", bad: 0, lost: []uint64{1, 2, 3}},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), Compression: S2Compression},
+				StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+			for range 3 {
+				_, _, err = fs.StoreMsg("foo", nil, []byte("bar"), 0)
+				require_NoError(t, err)
+			}
+
+			fs.mu.RLock()
+			mb := fs.blks[0]
+			fs.mu.RUnlock()
+			mb.mu.Lock()
+			defer mb.mu.Unlock()
+			_, err = mb.flushPendingMsgsLocked()
+			require_NoError(t, err)
+			buf, err := mb.loadBlock(nil)
+			require_NoError(t, err)
+
+			// Corrupt the record's subject and store the block compressed.
+			// Every record has the same length.
+			rl := msgHdrSize + len("foo") + len("bar") + recordHashSize
+			buf[test.bad*rl+msgHdrSize] ^= 1
+			cbuf, err := S2Compression.Compress(buf)
+			require_NoError(t, err)
+			meta := &CompressionInfo{Algorithm: S2Compression, OriginalSize: uint64(len(buf))}
+			cbuf = append(meta.MarshalMetadata(), cbuf...)
+			require_NoError(t, os.WriteFile(mb.mfn, cbuf, defaultFilePerms))
+
+			// The offset of the bad record is into the decompressed block, so the block is rewritten with the records before it.
+			ld, _, err := mb.rebuildStateLocked()
+			require_NoError(t, err)
+			require_NotNil(t, ld)
+			require_True(t, slices.Equal(ld.Msgs, test.lost))
+			got, err := os.ReadFile(mb.mfn)
+			require_NoError(t, err)
+			got, alg, err := mb.decode(got)
+			require_NoError(t, err)
+			if test.bad > 0 {
+				require_Equal(t, alg, S2Compression)
+			}
+			require_True(t, bytes.Equal(got, buf[:test.bad*rl]))
+		})
+	}
+}
+
+// A record corrupted before its block was compressed must only lose the records from it onwards.
+func TestFileStoreCorruptRecordKeepsPriorRecords(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fcfg.BlockSize = 256
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		// The first record leaves no records in the block.
+		for _, bad := range []uint64{2, 0} {
+			t.Run(fmt.Sprintf("Record%d", bad), func(t *testing.T) {
+				fcfg.StoreDir = t.TempDir()
+				open := func() *fileStore {
+					fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+					require_NoError(t, err)
+					return fs
+				}
+				fs := open()
+				defer func() { fs.Stop() }()
+				for i := range 5 {
+					_, _, err := fs.StoreMsg("foo", nil, fmt.Appendf(nil, "hello-%d", i), 0)
+					require_NoError(t, err)
+				}
+				fs.mu.RLock()
+				mb := fs.blks[0]
+				fs.mu.RUnlock()
+				require_NoError(t, mb.flushPendingMsgs())
+
+				// Flip a bit of the record's length on disk, the block isn't compressed yet.
+				// A record is 22 header bytes, "foo", "hello-N" and an 8 byte checksum.
+				buf, err := os.ReadFile(mb.mfn)
+				require_NoError(t, err)
+				require_Equal(t, len(buf), 5*40)
+				buf[bad*40+2] ^= 0x10
+				require_NoError(t, os.WriteFile(mb.mfn, buf, defaultFilePerms))
+
+				// Roll to a new block, and compress the old one if configured.
+				for i := 5; fs.numMsgBlocks() < 2; i++ {
+					_, _, err = fs.StoreMsg("foo", nil, fmt.Appendf(nil, "hello-%d", i), 0)
+					require_NoError(t, err)
+				}
+				mb.mu.Lock()
+				require_NoError(t, mb.recompressOnDiskIfNeeded())
+				require_Equal(t, mb.cmp, fcfg.Compression)
+				mb.clearCacheAndOffset()
+				mb.mu.Unlock()
+				// The first message of the next block stays readable.
+				fs.mu.RLock()
+				next := atomic.LoadUint64(&fs.blks[1].first.seq)
+				fs.mu.RUnlock()
+
+				check := func() {
+					t.Helper()
+					for seq := uint64(1); seq <= next; seq++ {
+						sm, err := fs.LoadMsg(seq, nil)
+						if seq <= bad || seq == next {
+							require_NoError(t, err)
+							require_Equal(t, string(sm.msg), fmt.Sprintf("hello-%d", seq-1))
+						} else {
+							require_Error(t, err, ErrStoreMsgNotFound)
+						}
+					}
+				}
+				check()
+				// Loading again uses the rewritten block.
+				mb.mu.Lock()
+				mb.clearCacheAndOffset()
+				mb.mu.Unlock()
+				check()
+
+				// Also after a restart, with and without the stream state file.
+				require_NoError(t, fs.Stop())
+				fs = open()
+				check()
+				require_NoError(t, fs.Stop())
+				require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+				fs = open()
+				check()
+			})
+		}
+	})
+}
+
+// Messages stored after the last block was truncated at a corrupt record must stay readable.
+func TestFileStoreCorruptLastBlockThenWrite(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		// The first record leaves an empty block, at startup or while running.
+		for _, bad := range []int{2, 0} {
+			for _, startup := range []bool{false, true} {
+				t.Run(fmt.Sprintf("Record%d-Startup=%v", bad, startup), func(t *testing.T) {
+					fcfg.StoreDir = t.TempDir()
+					open := func() *fileStore {
+						fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+						require_NoError(t, err)
+						return fs
+					}
+					fs := open()
+					defer func() { fs.Stop() }()
+					for i := range 5 {
+						_, _, err := fs.StoreMsg("foo", nil, fmt.Appendf(nil, "hello-%d", i), 0)
+						require_NoError(t, err)
+					}
+					fs.mu.RLock()
+					mb := fs.lmb
+					fs.mu.RUnlock()
+					require_NoError(t, mb.flushPendingMsgs())
+					mfn := mb.mfn
+					if startup {
+						require_NoError(t, fs.Stop())
+					}
+
+					// Flip a bit of the record's length, the cipher keeps it in place.
+					// A record is 22 header bytes, "foo", "hello-N" and an 8 byte checksum.
+					buf, err := os.ReadFile(mfn)
+					require_NoError(t, err)
+					require_Equal(t, len(buf), 5*40)
+					buf[bad*40+2] ^= 0x10
+					require_NoError(t, os.WriteFile(mfn, buf, defaultFilePerms))
+
+					if startup {
+						// Recovering without the stream state file truncates the block.
+						require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+						fs = open()
+					} else {
+						// Loading the block truncates it.
+						mb.mu.Lock()
+						mb.clearCacheAndOffset()
+						mb.mu.Unlock()
+						_, _ = fs.LoadMsg(1, nil)
+					}
+					// The stream's state is rebuilt in the background.
+					checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+						if msgs := fs.State().Msgs; msgs != uint64(bad) {
+							return fmt.Errorf("expected %d msgs, got %d", bad, msgs)
+						}
+						return nil
+					})
+
+					seqs := make([]uint64, 3)
+					for i := range seqs {
+						seqs[i], _, err = fs.StoreMsg("foo", nil, fmt.Appendf(nil, "new-%d", i), 0)
+						require_NoError(t, err)
+					}
+					check := func() {
+						t.Helper()
+						for i, seq := range seqs {
+							sm, err := fs.LoadMsg(seq, nil)
+							require_NoError(t, err)
+							require_Equal(t, string(sm.msg), fmt.Sprintf("new-%d", i))
+						}
+					}
+					// From disk, and after a restart.
+					fs.mu.RLock()
+					lmb := fs.lmb
+					fs.mu.RUnlock()
+					require_NoError(t, lmb.flushPendingMsgs())
+					lmb.mu.Lock()
+					lmb.clearCacheAndOffset()
+					lmb.mu.Unlock()
+					check()
+					require_NoError(t, fs.Stop())
+					fs = open()
+					check()
+				})
+			}
+		}
 	})
 }
 
@@ -2910,11 +3415,11 @@ func TestFileStoreConsumerRedeliveredLost(t *testing.T) {
 			t.Fatalf("Did not recover pending correctly")
 		}
 
-		o.UpdateAcks(7, 3)
-		o.UpdateAcks(6, 2)
+		o.UpdateAcks(7, 3, false)
+		o.UpdateAcks(6, 2, false)
 
 		restartConsumer()
-		o.UpdateAcks(4, 1)
+		o.UpdateAcks(4, 1, false)
 
 		state, _ := o.State()
 		if len(state.Pending) != 0 {
@@ -2962,7 +3467,7 @@ func TestFileStoreConsumerUpdateAcksFlushesRedelivered(t *testing.T) {
 		// Acking sseq 1 deletes it from Redelivered, but UpdateAcks bails out with
 		// ErrStoreMsgNotFound since it is no longer pending. The deletion must still
 		// be flushed.
-		require_Error(t, o.UpdateAcks(2, 1), ErrStoreMsgNotFound)
+		require_Error(t, o.UpdateAcks(2, 1, false), ErrStoreMsgNotFound)
 
 		restartConsumer()
 		defer o.Stop()
@@ -2970,6 +3475,16 @@ func TestFileStoreConsumerUpdateAcksFlushesRedelivered(t *testing.T) {
 		require_NoError(t, err)
 		require_Equal(t, len(state.Redelivered), 0)
 	})
+}
+
+// inFlusher returns true if the consumer flusher has not exited yet.
+func (o *consumerFileStore) inFlusher() bool {
+	select {
+	case <-o.fdch:
+		return false
+	default:
+		return true
+	}
 }
 
 func TestFileStoreConsumerFlusher(t *testing.T) {
@@ -3000,6 +3515,82 @@ func TestFileStoreConsumerFlusher(t *testing.T) {
 			}
 			return nil
 		})
+	})
+}
+
+func TestFileStoreConsumerOutdatedStateWriteKeepsDirty(t *testing.T) {
+	fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, StreamConfig{Name: "zzz", Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	cfg := &ConsumerConfig{AckPolicy: AckExplicit}
+	o, err := fs.ConsumerStore("o22", time.Time{}, cfg)
+	require_NoError(t, err)
+	oc := o.(*consumerFileStore)
+
+	// Let the flusher write once, it then waits before writing again.
+	ts := time.Now().UnixNano()
+	require_NoError(t, o.UpdateDelivered(1, 1, 1, ts))
+	checkFor(t, time.Second, time.Millisecond, func() error {
+		oc.mu.Lock()
+		defer oc.mu.Unlock()
+		if oc.dirty || oc.writing {
+			return fmt.Errorf("Not flushed yet")
+		}
+		return nil
+	})
+
+	// Write a state that's outdated by the time it's written.
+	buf, err := o.EncodedState()
+	require_NoError(t, err)
+	require_NoError(t, o.UpdateDelivered(2, 2, 1, ts))
+	require_NoError(t, oc.writeState(buf))
+
+	// The last update must still be written when stopping.
+	require_NoError(t, o.Stop())
+	o, err = fs.ConsumerStore("o22", time.Time{}, cfg)
+	require_NoError(t, err)
+	defer o.Stop()
+
+	state, err := o.State()
+	require_NoError(t, err)
+	require_Equal(t, state.Delivered.Consumer, 2)
+}
+
+func TestFileStoreConsumerSkippedStateWriteKicksFlusher(t *testing.T) {
+	fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, StreamConfig{Name: "zzz", Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	cfg := &ConsumerConfig{AckPolicy: AckExplicit}
+	o, err := fs.ConsumerStore("o22", time.Time{}, cfg)
+	require_NoError(t, err)
+	defer o.Stop()
+	oc := o.(*consumerFileStore)
+
+	// Pretend another write is in flight, so this one is skipped.
+	oc.mu.Lock()
+	oc.writing = true
+	oc.mu.Unlock()
+	require_NoError(t, o.SetStarting(5))
+	oc.mu.Lock()
+	oc.writing = false
+	oc.mu.Unlock()
+
+	// The flusher must write the skipped state afterward, without another update or a stop.
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		buf, err := os.ReadFile(oc.ifn)
+		if err != nil {
+			return err
+		}
+		state, err := decodeConsumerState(buf)
+		if err != nil {
+			return err
+		}
+		if state.Delivered.Stream != 5 || state.AckFloor.Stream != 5 {
+			return fmt.Errorf("Skipped state not written yet: %+v", state)
+		}
+		return nil
 	})
 }
 
@@ -3046,7 +3637,7 @@ func TestFileStoreConsumerDeliveredUpdates(t *testing.T) {
 		testDelivered(5, 130)
 
 		// If we try to do an ack this should err since we are not configured with ack policy.
-		if err := o.UpdateAcks(1, 100); err != ErrNoAckPolicy {
+		if err := o.UpdateAcks(1, 100, false); err != ErrNoAckPolicy {
 			t.Fatalf("Expected a no ack policy error on update acks, got %v", err)
 		}
 		// Also if we do an update with a delivery count of anything but 1 here should also give same error.
@@ -3104,7 +3695,7 @@ func TestFileStoreConsumerDeliveredAndAckUpdates(t *testing.T) {
 
 		testBadAck := func(dseq, sseq uint64) {
 			t.Helper()
-			if err := o.UpdateAcks(dseq, sseq); err == nil {
+			if err := o.UpdateAcks(dseq, sseq, false); err == nil {
 				t.Fatalf("Expected error but got none")
 			}
 		}
@@ -3113,7 +3704,7 @@ func TestFileStoreConsumerDeliveredAndAckUpdates(t *testing.T) {
 
 		testAck := func(dseq, sseq, dflr, sflr uint64) {
 			t.Helper()
-			if err := o.UpdateAcks(dseq, sseq); err != nil {
+			if err := o.UpdateAcks(dseq, sseq, false); err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
 			pending--
@@ -3244,6 +3835,26 @@ func TestFileStoreStreamDeleteDirNotEmpty(t *testing.T) {
 		if err := fs.Delete(true); err != nil {
 			t.Fatalf("Delete returned an error: %v", err)
 		}
+	})
+}
+
+func TestFileStoreStreamDeleteWhileEarlierDeletePending(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fs, err := newFileStoreWithCreated(fcfg, StreamConfig{Name: "zzz", Storage: FileStorage}, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+		_, _, err = fs.StoreMsg("foo", nil, []byte("Hello World"), 0)
+		require_NoError(t, err)
+
+		// An earlier delete of the same name can still be removing its directory.
+		pending := filepath.Join(filepath.Dir(fcfg.StoreDir), tsep+filepath.Base(fcfg.StoreDir))
+		require_NoError(t, os.MkdirAll(pending, defaultDirPerms))
+		require_NoError(t, os.WriteFile(filepath.Join(pending, "old"), []byte("OK"), defaultFilePerms))
+
+		// The data must not be left behind for a stream recreated with this name.
+		require_NoError(t, fs.Delete(false))
+		_, err = os.Stat(fcfg.StoreDir)
+		require_True(t, os.IsNotExist(err))
 	})
 }
 
@@ -3383,6 +3994,33 @@ func TestFileStoreStreamFailToRollBug(t *testing.T) {
 			t.Fatalf("Expected block to be <= 512, got %d", blkSize)
 		}
 	})
+}
+
+func TestFileStoreConsumerStateDecodeRejectsBadCounts(t *testing.T) {
+	// A valid header with ack floor and delivered sequences.
+	header := func() []byte {
+		b := []byte{magic, 2}
+		for range 4 {
+			b = binary.AppendUvarint(b, 1)
+		}
+		return b
+	}
+	for _, test := range []struct {
+		title string
+		buf   []byte
+	}{
+		// Would otherwise allocate for a huge number of pending entries.
+		{title: "Pending", buf: binary.AppendUvarint(header(), 1<<62)},
+		// Would otherwise allocate and loop for a huge number of redelivered entries.
+		{title: "Redelivered", buf: binary.AppendUvarint(append(header(), 0), 1<<62)},
+		// The second redelivered entry is cut off.
+		{title: "RedeliveredShort", buf: append(binary.AppendUvarint(append(header(), 0), 2), 1, 1, 1, 0x80)},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			_, err := decodeConsumerState(test.buf)
+			require_Error(t, err, errCorruptState)
+		})
+	}
 }
 
 // We had a case where a consumer state had a redelivered record that had seq of 0.
@@ -3702,7 +4340,9 @@ func TestFileStoreSparseCompaction(t *testing.T) {
 		fs.mu.RUnlock()
 		require_Len(t, blks, 1)
 		state := fs.State()
+		fs.mu.Lock()
 		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
 		require_NoError(t, err)
 		require_NoError(t, fs.writeTombstone(state.LastSeq, state.LastTime.UnixNano()))
 
@@ -5086,6 +5726,388 @@ func TestFileStoreCompactAllWithDanglingLMB(t *testing.T) {
 		_, _, err = fs.StoreMsg(subj, nil, msg, 0)
 		require_NoError(t, err)
 	})
+}
+
+func TestFileStoreCompactEmptyLastBlockMaxMsgsPer(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo", "bar"}, Storage: FileStorage, MaxMsgsPer: 2}
+		fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		for _, subj := range []string{"foo", "foo", "bar"} {
+			_, _, err = fs.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+		}
+		_, err = fs.PurgeEx("bar", 0, 0)
+		require_NoError(t, err)
+
+		// Compacting empties the last block, but it must not hold on to the removed messages.
+		purged, err := fs.Compact(3)
+		require_NoError(t, err)
+		require_Equal(t, purged, 2)
+		fs.mu.RLock()
+		lmb := fs.lmb
+		fs.mu.RUnlock()
+		lmb.mu.RLock()
+		fseq, lseq := lmb.first.seq, lmb.last.seq
+		lmb.mu.RUnlock()
+		require_Equal(t, fseq, 4)
+		require_Equal(t, lseq, 3)
+
+		for range 2 {
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+		}
+
+		// Reloading the subject state must not bring back the removed messages.
+		lmb.mu.Lock()
+		lmb.fss = nil
+		lmb.clearCacheAndOffset()
+		lmb.mu.Unlock()
+		require_Equal(t, fs.SubjectsState("foo")["foo"], SimpleState{Msgs: 2, First: 4, Last: 5})
+
+		// Enforcing MaxMsgsPer used to spin forever on the removed messages.
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := fs.StoreMsg("foo", nil, nil, 0)
+			done <- err
+		}()
+		select {
+		case err = <-done:
+			require_NoError(t, err)
+		case <-time.After(5 * time.Second):
+			fs.Stop()
+			t.Fatal("Storing message did not return")
+		}
+		require_Equal(t, fs.SubjectsState("foo")["foo"], SimpleState{Msgs: 2, First: 5, Last: 6})
+	})
+}
+
+func TestFileStoreCompactFirstSeqNotFromEmptyBlock(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		store := func() {
+			_, _, err := fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+		}
+		remove := func(seq uint64) {
+			removed, err := fs.RemoveMsg(seq)
+			require_NoError(t, err)
+			require_True(t, removed)
+		}
+
+		// 1.blk
+		store()
+		store()
+		// 2.blk only holds a tombstone.
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+		remove(2)
+		// 3.blk has its first message removed.
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+		store()
+		store()
+		remove(3)
+		purged, err := fs.Compact(2)
+		require_NoError(t, err)
+		require_Equal(t, purged, 1)
+
+		// The first sequence must be the first message, not where an empty block starts.
+		before := fs.State()
+		require_Equal(t, before.Msgs, 1)
+		require_Equal(t, before.FirstSeq, 4)
+		require_Len(t, len(before.Deleted), 0)
+
+		// And it must not change after a restart either.
+		fs.Stop()
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		if state := fs.State(); !reflect.DeepEqual(state, before) {
+			t.Fatalf("Expected state\n of %+v, \ngot %+v", before, state)
+		}
+	})
+}
+
+func TestFileStoreWriteFullStateWithLeftoverEmptyBlocks(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// 1.blk only holds a skipped sequence.
+		_, err = fs.SkipMsg(0)
+		require_NoError(t, err)
+		// 2.blk has its first message removed.
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		_, err = fs.RemoveMsg(2)
+		require_NoError(t, err)
+
+		before := fs.State()
+		require_Equal(t, before.Msgs, 1)
+		require_Equal(t, before.FirstSeq, 3)
+		require_Equal(t, before.LastSeq, 3)
+
+		// The empty block must not be seen as an inconsistency.
+		require_NoError(t, fs.forceWriteFullState())
+
+		// And recovering from the written state must not change it.
+		fs.Stop()
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		if state := fs.State(); !reflect.DeepEqual(state, before) {
+			t.Fatalf("Expected state\n of %+v, \ngot %+v", before, state)
+		}
+	})
+}
+
+func TestFileStoreRebuildStateFirstSeqWithLeftoverEmptyBlocks(t *testing.T) {
+	t.Run("NoMessages", func(t *testing.T) {
+		testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+			created := time.Now()
+			fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			// 1.blk
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+			// 2.blk only holds a tombstone.
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+			_, err = fs.RemoveMsg(2)
+			require_NoError(t, err)
+			// 3.blk, removing its only message leaves a block for its tombstone instead.
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+			_, err = fs.RemoveMsg(3)
+			require_NoError(t, err)
+
+			// Older servers compacted 1.blk away but left 2.blk on disk, without messages left.
+			fs.Stop()
+			mdir := filepath.Join(fcfg.StoreDir, msgDir)
+			require_NoError(t, os.Remove(filepath.Join(mdir, fmt.Sprintf(blkScan, 1))))
+			require_NoError(t, os.Remove(filepath.Join(mdir, streamStreamStateFile)))
+
+			fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			fs.mu.RLock()
+			lblks := len(fs.blks)
+			fs.mu.RUnlock()
+			require_Equal(t, lblks, 2)
+
+			state := fs.State()
+			require_Equal(t, state.Msgs, 0)
+			require_Equal(t, state.FirstSeq, 4)
+			require_Equal(t, state.LastSeq, 3)
+
+			// Rebuilding must not take the first sequence from where the first empty block starts.
+			fs.rebuildState(nil)
+			state = fs.State()
+			require_Equal(t, state.Msgs, 0)
+			require_Equal(t, state.FirstSeq, 4)
+			require_Equal(t, state.LastSeq, 3)
+		})
+	})
+
+	t.Run("WithMessages", func(t *testing.T) {
+		testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+			fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			// 1.blk only holds a skipped sequence.
+			_, err = fs.SkipMsg(0)
+			require_NoError(t, err)
+			// 2.blk has its first message removed.
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+			_, err = fs.RemoveMsg(2)
+			require_NoError(t, err)
+			// 3.blk is empty and ends at the same last sequence, without a timestamp.
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+
+			before := fs.State()
+			require_Equal(t, before.Msgs, 1)
+			require_Equal(t, before.FirstSeq, 3)
+			require_Equal(t, before.LastSeq, 3)
+
+			// Rebuilding must take the first sequence from the first message, and keep the last timestamp.
+			fs.rebuildState(nil)
+			if state := fs.State(); !reflect.DeepEqual(state, before) {
+				t.Fatalf("Expected state\n of %+v, \ngot %+v", before, state)
+			}
+		})
+	})
+}
+
+func TestFileStoreMaxMsgsPerNoProgressDoesNotSpin(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo", "bar"}, Storage: FileStorage, MaxMsgsPer: 1}
+		fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		_, _, err = fs.StoreMsg("bar", nil, nil, 0)
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		_, err = fs.RemoveMsg(1)
+		require_NoError(t, err)
+
+		// Corrupt the per-subject state, pointing below the first sequence.
+		fs.mu.RLock()
+		lmb := fs.lmb
+		fs.mu.RUnlock()
+		lmb.mu.Lock()
+		ss, ok := lmb.fss.Find([]byte("foo"))
+		require_True(t, ok)
+		ss.First, ss.firstNeedsUpdate = 1, false
+		lmb.mu.Unlock()
+
+		// Enforcing MaxMsgsPer can't make progress, but must not spin forever.
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := fs.StoreMsg("foo", nil, nil, 0)
+			done <- err
+		}()
+		select {
+		case err = <-done:
+			require_NoError(t, err)
+		case <-time.After(5 * time.Second):
+			fs.Stop()
+			t.Fatal("Storing message did not return")
+		}
+	})
+}
+
+func TestFileStoreMaxMsgsPerStaleSubjectStateAfterBlockCompact(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage, MaxMsgsPer: 3}
+		fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		for range 3 {
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+		}
+		// Move on to a new block, since the last block is never compacted.
+		fs.mu.Lock()
+		mb := fs.lmb
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+
+		// Removing the last and first leaves both to be lazily recalculated.
+		_, err = fs.RemoveMsg(3)
+		require_NoError(t, err)
+		_, err = fs.RemoveMsg(1)
+		require_NoError(t, err)
+
+		// Syncing compacts the block, so the stale first and last are now outside of it.
+		fs.syncBlocks()
+		mb.mu.RLock()
+		fseq, lseq := mb.first.seq, mb.last.seq
+		mb.mu.RUnlock()
+		require_Equal(t, fseq, 2)
+		require_Equal(t, lseq, 2)
+
+		// The stale first must not stop MaxMsgsPer from being enforced.
+		for range 3 {
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+		}
+		require_Equal(t, fs.SubjectsState("foo")["foo"], SimpleState{Msgs: 3, First: 4, Last: 6})
+	})
+}
+
+func TestFileStoreRecalculateForSubjAfterBlockCompact(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		remove   []uint64
+		expected SimpleState
+	}{
+		{"Last", []uint64{4}, SimpleState{Msgs: 3, First: 1, Last: 3}},
+		{"FirstAndLast", []uint64{4, 1}, SimpleState{Msgs: 2, First: 2, Last: 3}},
+		{"FirstAndLastOneLeft", []uint64{4, 3, 1}, SimpleState{Msgs: 1, First: 2, Last: 2}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+			fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, cfg)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			for range 4 {
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			// Move on to a new block, since the last block must not be compacted.
+			fs.mu.Lock()
+			mb := fs.lmb
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+
+			for _, seq := range test.remove {
+				_, err = fs.RemoveMsg(seq)
+				require_NoError(t, err)
+			}
+
+			mb.mu.Lock()
+			defer mb.mu.Unlock()
+			// Compacting drops the removed messages, so the stale last is now outside the block.
+			require_NoError(t, mb.compact())
+			ss, ok := mb.fss.Find([]byte("foo"))
+			require_True(t, ok)
+			require_NoError(t, mb.recalculateForSubj("foo", ss))
+			require_Equal(t, *ss, test.expected)
+		})
+	}
 }
 
 func TestFileStoreStateWithBlkFirstDeleted(t *testing.T) {
@@ -7466,6 +8488,114 @@ func TestFileStoreMultiLastSeqs(t *testing.T) {
 	seqs, err = fs.MultiLastSeqs([]string{">"}, 99, -1)
 	require_NoError(t, err)
 	checkResults(seqs, []uint64{97, 98, 99})
+
+	// No subjects match the filter.
+	seqs, err = fs.MultiLastSeqs([]string{"missing.*"}, 0, -1)
+	require_NoError(t, err)
+	checkResults(seqs, nil)
+}
+
+func TestFileStoreMultiLastSeqsDeletedBlocks(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		subjects []string
+		deletes  []uint64
+		filters  []string
+		maxSeq   uint64
+		want     []uint64
+	}{
+		{
+			name:     "removed last block",
+			subjects: []string{"foo.a", "foo.b", "foo.b", "foo.a", "foo.a", "foo.a", "foo.b", "foo.b", "foo.b"},
+			deletes:  []uint64{4, 5, 6},
+			filters:  []string{"foo.a"},
+			maxSeq:   8,
+			want:     []uint64{1},
+		},
+		{
+			name:     "multiple subjects with removed last block",
+			subjects: []string{"foo.a", "foo.c", "foo.c", "foo.a", "foo.c", "foo.c", "foo.b", "foo.b", "foo.b"},
+			deletes:  []uint64{4, 5, 6},
+			filters:  []string{"foo.a", "foo.c"},
+			maxSeq:   8,
+			want:     []uint64{1, 3},
+		},
+		{
+			name:     "subjects with existing and removed last blocks",
+			subjects: []string{"foo.a", "foo.c", "foo.c", "foo.a", "foo.a", "foo.a", "foo.b", "foo.b", "foo.b"},
+			deletes:  []uint64{4, 5, 6},
+			filters:  []string{"foo.a", "foo.c"},
+			maxSeq:   8,
+			want:     []uint64{1, 3},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Each block holds three messages, so deleting 4-6 removes block 2.
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 128},
+				StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+			for _, subject := range test.subjects {
+				_, _, err := fs.StoreMsg(subject, nil, []byte("x"), 0)
+				require_NoError(t, err)
+			}
+			for _, seq := range test.deletes {
+				removed, err := fs.RemoveMsg(seq)
+				require_NoError(t, err)
+				require_True(t, removed)
+			}
+			seqs, err := fs.MultiLastSeqs(test.filters, test.maxSeq, 0)
+			require_NoError(t, err)
+			if !slices.Equal(seqs, test.want) {
+				t.Errorf("MultiLastSeqs: expected %v, got %v", test.want, seqs)
+			}
+			var delivered []uint64
+			total, pending, err := fs.MultiLastMsgs(test.filters, 0, test.maxSeq, 1024, func(sm *StoreMsg, _ uint64) bool {
+				delivered = append(delivered, sm.seq)
+				return true
+			})
+			require_NoError(t, err)
+			require_Equal(t, total, uint64(len(test.want)))
+			require_Equal(t, pending, uint64(0))
+			if !slices.Equal(delivered, test.want) {
+				t.Errorf("MultiLastMsgs: expected %v, got %v", test.want, delivered)
+			}
+		})
+	}
+}
+
+func TestFileStoreMultiLastSeqsOverlappingFilters(t *testing.T) {
+	// Each block holds three messages, placing foo.a and foo.b in separate blocks.
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 128},
+		StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	for _, subject := range []string{"foo.a", "foo.a", "foo.a", "foo.b", "foo.b", "foo.b"} {
+		_, _, err := fs.StoreMsg(subject, nil, []byte("x"), 0)
+		require_NoError(t, err)
+	}
+
+	filters := []string{"foo.*", "foo.a"}
+	const maxSeq = 5
+	want := []uint64{3, 5}
+	seqs, err := fs.MultiLastSeqs(filters, maxSeq, 0)
+	require_NoError(t, err)
+	if !slices.Equal(seqs, want) {
+		t.Errorf("MultiLastSeqs: expected %v, got %v", want, seqs)
+	}
+	var delivered []uint64
+	total, pending, err := fs.MultiLastMsgs(filters, 0, maxSeq, 1024, func(sm *StoreMsg, _ uint64) bool {
+		delivered = append(delivered, sm.seq)
+		return true
+	})
+	require_NoError(t, err)
+	require_Equal(t, total, uint64(len(want)))
+	require_Equal(t, pending, uint64(0))
+	if !slices.Equal(delivered, want) {
+		t.Errorf("MultiLastMsgs: expected %v, got %v", want, delivered)
+	}
 }
 
 func TestFileStoreMultiLastSeqsMaxAllowed(t *testing.T) {
@@ -8063,6 +9193,261 @@ func TestFileStoreFilteredPendingPSIMFirstBlockUpdateNextBlock(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestFileStoreFilteredPendingPSIMFirstBlockUpdateAfterTruncate(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo", "bar"}, Storage: FileStorage, MaxMsgsPer: 2})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	store := func(subj string) {
+		_, _, err := fs.StoreMsg(subj, nil, nil, 0)
+		require_NoError(t, err)
+	}
+	fetch := func(subj string) psi {
+		fs.mu.RLock()
+		defer fs.mu.RUnlock()
+		info, ok := fs.psim.Find([]byte(subj))
+		require_True(t, ok)
+		return *info
+	}
+
+	// 1.blk
+	store("foo")
+	store("bar")
+	// 2.blk
+	fs.mu.Lock()
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	store("bar")
+	// 3.blk, the limit removes the first "foo" but leaves fblk as is.
+	fs.mu.Lock()
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	store("foo")
+	store("foo")
+	info := fetch("foo")
+	require_Equal(t, info.total, 2)
+	require_Equal(t, info.fblk, 1)
+	require_Equal(t, info.lblk, 3)
+
+	// A filtered scan would now find the first "foo" in 3.blk, and defer moving fblk there.
+	fs.mu.RLock()
+	mb := fs.bim[3]
+	fs.mu.RUnlock()
+	require_NotNil(t, mb)
+
+	// Truncating removes 3.blk, new messages go into 2.blk and a new 3.blk.
+	require_NoError(t, fs.Truncate(3))
+	store("foo")
+	fs.mu.Lock()
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	store("bar")
+	info = fetch("foo")
+	require_Equal(t, info.total, 1)
+	require_Equal(t, info.fblk, 2)
+	require_Equal(t, info.lblk, 2)
+
+	// The deferred update arriving only now must not skip past 2.blk.
+	fs.updateFirstBlock("foo", false, 3, mb)
+	require_Equal(t, fetch("foo").fblk, 2)
+	require_Equal(t, fs.SubjectsState("foo")["foo"], SimpleState{Msgs: 1, First: 4, Last: 4})
+}
+
+func TestFileStoreFilteredStateLastWithOutdatedPSIMLastBlock(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo.*", "bar"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	store := func(subj string) {
+		_, _, err := fs.StoreMsg(subj, nil, nil, 0)
+		require_NoError(t, err)
+	}
+
+	// 1.blk
+	store("foo.a")
+	store("bar")
+	// 2.blk
+	fs.mu.Lock()
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	store("bar")
+	// 3.blk
+	fs.mu.Lock()
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	store("foo.a")
+	store("bar")
+
+	// Removing the last "foo.a" leaves lblk as is.
+	_, err = fs.RemoveMsg(4)
+	require_NoError(t, err)
+	fs.mu.RLock()
+	info, ok := fs.psim.Find([]byte("foo.a"))
+	fs.mu.RUnlock()
+	require_True(t, ok)
+	require_Equal(t, info.total, 1)
+	require_Equal(t, info.lblk, 3)
+
+	// The last sequence is in 1.blk, not in 3.blk.
+	for _, filter := range []string{"foo.a", "foo.*"} {
+		ss, err := fs.FilteredState(1, filter)
+		require_NoError(t, err)
+		require_Equal(t, ss, SimpleState{Msgs: 1, First: 1, Last: 1})
+	}
+}
+
+func TestFileStoreLastSeqPSIMLastBlockUpdate(t *testing.T) {
+	for _, filter := range []string{"foo.a", "foo.*"} {
+		t.Run(filter, func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir()},
+				StreamConfig{Name: "zzz", Subjects: []string{"foo.*", "bar"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			store := func(subj string) uint64 {
+				seq, _, err := fs.StoreMsg(subj, nil, nil, 0)
+				require_NoError(t, err)
+				return seq
+			}
+			lblk := func() uint32 {
+				fs.mu.RLock()
+				defer fs.mu.RUnlock()
+				info, ok := fs.psim.Find([]byte("foo.a"))
+				require_True(t, ok)
+				return info.lblk
+			}
+
+			// 1.blk
+			store("foo.a")
+			// 2.blk
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+			store("bar")
+			// 3.blk, removing the last "foo.a" leaves lblk as is.
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+			_, err = fs.RemoveMsg(store("foo.a"))
+			require_NoError(t, err)
+			require_Equal(t, lblk(), 3)
+
+			// Finding the last message in 1.blk moves lblk down to it.
+			seq, err := fs.LoadLastSeq(filter)
+			require_NoError(t, err)
+			require_Equal(t, seq, 1)
+			checkFor(t, time.Second, 10*time.Millisecond, func() error {
+				if l := lblk(); l != 1 {
+					return fmt.Errorf("expected lblk 1, got %d", l)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+func TestFileStoreLastSeqPSIMLastBlockUpdateAfterStore(t *testing.T) {
+	for _, filter := range []string{"foo.a", "foo.*"} {
+		for _, test := range []struct {
+			name     string
+			truncate bool
+			grow     bool
+			unload   bool
+			lblk     uint32
+		}{
+			{"Store", false, false, false, 4},
+			{"StoreAndGrow", false, true, false, 4},
+			{"StoreAndGrowUnloaded", false, true, true, 4},
+			{"Truncate", true, false, false, 2},
+		} {
+			t.Run(filter+"/"+test.name, func(t *testing.T) {
+				fs, err := newFileStore(
+					FileStoreConfig{StoreDir: t.TempDir()},
+					StreamConfig{Name: "zzz", Subjects: []string{"foo.*", "bar"}, Storage: FileStorage})
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				store := func(subj string) uint64 {
+					seq, _, err := fs.StoreMsg(subj, nil, nil, 0)
+					require_NoError(t, err)
+					return seq
+				}
+
+				// 1.blk
+				store("foo.a")
+				// 2.blk
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+				store("bar")
+				// 3.blk, removing the last "foo.a" leaves lblk as is.
+				// Its tombstone goes into 4.blk, as 3.blk was emptied.
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+				_, err = fs.RemoveMsg(store("foo.a"))
+				require_NoError(t, err)
+
+				// A scan would now find the last "foo.a" in 1.blk, and defer moving lblk there.
+				fs.mu.RLock()
+				mb, lmbi := fs.bim[1], fs.lmb.index
+				fs.mu.RUnlock()
+				require_NotNil(t, mb)
+				require_Equal(t, lmbi, 4)
+
+				// A new "foo.a" goes into the last block before the deferred update.
+				if test.truncate {
+					// Truncating makes 2.blk the last block again.
+					require_NoError(t, fs.Truncate(2))
+				}
+				seq := store("foo.a")
+				if test.grow {
+					// 5.blk, the last block moves past the one holding the new message.
+					fs.mu.Lock()
+					_, err = fs.newMsgBlockForWrite()
+					fs.mu.Unlock()
+					require_NoError(t, err)
+					store("bar")
+				}
+				if test.unload {
+					// The block holding the new message has its subject state unloaded.
+					fs.mu.RLock()
+					nmb := fs.bim[4]
+					fs.mu.RUnlock()
+					nmb.mu.Lock()
+					nmb.fss = nil
+					nmb.mu.Unlock()
+				}
+
+				// The deferred update must not move lblk below the new message.
+				fs.updateLastBlock(filter, subjectHasWildcard(filter), 1, mb, lmbi)
+				fs.mu.RLock()
+				info, ok := fs.psim.Find([]byte("foo.a"))
+				fs.mu.RUnlock()
+				require_True(t, ok)
+				require_Equal(t, info.lblk, test.lblk)
+				lseq, err := fs.LoadLastSeq(filter)
+				require_NoError(t, err)
+				require_Equal(t, lseq, seq)
+			})
+		}
+	}
 }
 
 func TestFileStoreLargeSparseMsgsDoNotLoadAfterLast(t *testing.T) {
@@ -9020,6 +10405,212 @@ func Benchmark_FileStoreCreateConsumerStores(b *testing.B) {
 	}
 }
 
+func BenchmarkFileStoreLoadMsgRejectedMessages(b *testing.B) {
+	benchmarkFileStoreLoadMsgRejectedMessages(b, false)
+}
+
+func BenchmarkFileStoreLoadMsgMultiRejectedMessages(b *testing.B) {
+	benchmarkFileStoreLoadMsgRejectedMessages(b, true)
+}
+
+func benchmarkFileStoreLoadMsgRejectedMessages(b *testing.B, multi bool) {
+	for _, test := range []struct {
+		name string
+		msgs int
+		size int
+	}{
+		{"ManySmall", 65536, 16},
+		{"Large", 64, 64 * 1024},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: b.TempDir(), BlockSize: 8 * 1024 * 1024},
+				StreamConfig{Name: "bench", Subjects: []string{"data.>"}, Storage: FileStorage})
+			require_NoError(b, err)
+			defer fs.Stop()
+
+			_, _, err = fs.StoreMsg("data.match", nil, []byte("match"), 0)
+			require_NoError(b, err)
+			payload := bytes.Repeat([]byte("x"), test.size)
+			for range test.msgs {
+				_, _, err = fs.StoreMsg("data.other", nil, payload, 0)
+				require_NoError(b, err)
+			}
+			last, _, err := fs.StoreMsg("data.match", nil, []byte("match"), 0)
+			require_NoError(b, err)
+			require_Equal(b, fs.numMsgBlocks(), 1)
+
+			sl := gsl.NewSimpleSublist()
+			require_NoError(b, sl.Insert("data.match", struct{}{}))
+			if multi {
+				require_NoError(b, sl.Insert("data.absent", struct{}{}))
+			}
+			for _, reverse := range []bool{false, true} {
+				name, loadMsg := "Next", fs.LoadNextMsgMulti
+				start, want := uint64(2), last
+				if reverse {
+					name, loadMsg = "Prev", fs.LoadPrevMsgMulti
+					start, want = last-1, 1
+				}
+				b.Run(name, func(b *testing.B) {
+					var smv StoreMsg
+					// Warm the cache and start inside the matching subject's bounds.
+					sm, seq, err := loadMsg(sl, start, &smv)
+					require_NoError(b, err)
+					require_Equal(b, seq, want)
+					require_Equal(b, sm.seq, want)
+					b.ReportAllocs()
+					b.ResetTimer()
+					for range b.N {
+						sm, seq, err := loadMsg(sl, start, &smv)
+						if err != nil || seq != want || sm == nil || sm.seq != want {
+							b.Fatalf("Expected sequence %d, got %d: %v", want, seq, err)
+						}
+					}
+					b.StopTimer()
+				})
+			}
+		})
+	}
+}
+
+func BenchmarkFileStoreLoadNextMsgMultiSparseHistory(b *testing.B) {
+	const keys = 100000
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: b.TempDir(), BlockSize: 8 * 1024 * 1024},
+		StreamConfig{Name: "KV_bench", Subjects: []string{"$KV.bench.>"}, Storage: FileStorage, MaxMsgsPer: 1})
+	require_NoError(b, err)
+	defer fs.Stop()
+	// Insert 100K messages
+	for key := range keys {
+		subj := fmt.Sprintf("$KV.bench.%c.k%d", "ab"[key%2], key)
+		_, _, err := fs.StoreMsg(subj, nil, []byte("value"), 0)
+		require_NoError(b, err)
+
+	}
+	// Remove 80% of the messages
+	for seq := uint64(1); seq <= keys; seq++ {
+		if seq%5 != 0 {
+			_, err := fs.RemoveMsg(seq)
+			require_NoError(b, err)
+		}
+	}
+	fs.mu.Lock()
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(b, err)
+	_, _, err = fs.StoreMsg("$KV.bench.c.match", nil, []byte("value"), 0)
+	require_NoError(b, err)
+
+	for _, test := range []struct {
+		name     string
+		prefixes string
+	}{
+		{"AllMatching", "ab"},
+		{"HalfMatching", "ac"},
+		{"NoMatching", "cd"},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			sl := gsl.NewSimpleSublist()
+			for _, prefix := range test.prefixes {
+				require_NoError(b, sl.Insert(fmt.Sprintf("$KV.bench.%c.>", prefix), struct{}{}))
+			}
+			var smv StoreMsg
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				// Skip the initial intersection in LoadNextMsgMulti.
+				start := uint64(6)
+				for {
+					_, seq, err := fs.LoadNextMsgMulti(sl, start, &smv)
+					if err != nil {
+						require_Error(b, err, ErrStoreEOF)
+						break
+					}
+					start = seq + 1
+				}
+			}
+			b.StopTimer()
+		})
+	}
+}
+
+func BenchmarkFileStoreLoadNextMsgMultiRepeatedSubjects(b *testing.B) {
+	benchmarkFileStoreLoadMsgMulti(b, false)
+}
+
+func BenchmarkFileStoreLoadPrevMsgMultiRepeatedSubjects(b *testing.B) {
+	benchmarkFileStoreLoadMsgMulti(b, true)
+}
+
+func benchmarkFileStoreLoadMsgMulti(b *testing.B, reverse bool) {
+	for _, test := range []struct {
+		name   string
+		keys   int
+		msgs   int
+		pad    int
+		blocks int
+		filter string
+	}{
+		{"RepeatedMoreSubjects", 4000, 40000, 0, 1, "data.*.*"},
+		{"RepeatedAcrossBlocks", 2000, 16000, 2048, 5, "data.*.*"},
+		{"RepeatedWildcardIndex", 256, 8192, 0, 1, "data.>"},
+		{"Unique", 20000, 80000, 0, 1, "data.*.*"},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: b.TempDir(), BlockSize: 8 * 1024 * 1024},
+				StreamConfig{Name: "bench", Subjects: []string{"data.*.*"}, Storage: FileStorage})
+			require_NoError(b, err)
+			defer fs.Stop()
+
+			payload := append([]byte(`{"v": 1}`), bytes.Repeat([]byte(" "), test.pad)...)
+			for i := range test.msgs {
+				subj := fmt.Sprintf("data.%016x.k%d", (i/4)%test.keys, i%4+1)
+				_, _, err := fs.StoreMsg(subj, nil, payload, 0)
+				require_NoError(b, err)
+			}
+			require_Equal(b, fs.numMsgBlocks(), test.blocks)
+
+			loadMsg := fs.LoadNextMsgMulti
+			first, end, step := 1, test.msgs+1, 1
+			if reverse {
+				loadMsg = fs.LoadPrevMsgMulti
+				first, end, step = test.msgs, 0, -1
+			}
+
+			for _, multi := range []bool{true, false} {
+				name := "Single"
+				sl := gsl.NewSublist[struct{}]()
+				if multi {
+					name = "Multi"
+					for kind := 1; kind <= 4; kind++ {
+						require_NoError(b, sl.Insert(fmt.Sprintf("data.*.k%d", kind), struct{}{}))
+					}
+				} else {
+					require_NoError(b, sl.Insert(test.filter, struct{}{}))
+				}
+				b.Run(name, func(b *testing.B) {
+					var smv StoreMsg
+					b.ReportAllocs()
+					b.ResetTimer()
+					for range b.N {
+						for seq := first; seq != end; seq += step {
+							sm, nseq, err := loadMsg(sl, uint64(seq), &smv)
+							if err != nil {
+								b.Fatal(err)
+							}
+							if nseq != uint64(seq) || sm.seq != uint64(seq) {
+								b.Fatalf("Expected sequence %d, got %d (%d)", seq, nseq, sm.seq)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestFileStoreMaxMsgsPerSubjectOneStaleFblkAfterRestart(t *testing.T) {
 	sd := t.TempDir()
 	fcfg := FileStoreConfig{StoreDir: sd, BlockSize: 256}
@@ -9220,6 +10811,48 @@ func Benchmark_FileStoreSyncDeletedPartialBlocks(b *testing.B) {
 	}
 }
 
+// Measures loading a full block from disk back into the cache, which happens
+// whenever a message is read or removed from a block whose cache was released.
+func Benchmark_FileStoreLoadBlockWithHeaders(b *testing.B) {
+	msgID := genHeader(nil, JSMsgId, "c2b5a1f0-6f0e-4c1b-9a4e-3b2f1d0e9c8a")
+	trace := genHeader(msgID, "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	trace = genHeader(trace, "tracestate", "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")
+	for _, bc := range []struct {
+		name string
+		hdr  []byte
+	}{
+		{"NoHeaders", nil},
+		{"MsgId", msgID},
+		{"MsgIdAndTrace", trace},
+		{"TTL", genHeader(nil, JSMessageTTL, "1h")},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: b.TempDir(), BlockSize: defaultMediumBlockSize},
+				StreamConfig{Name: "zzz", Storage: FileStorage, Subjects: []string{"foo"}})
+			require_NoError(b, err)
+			defer fs.Stop()
+
+			msg := make([]byte, 64)
+			for fs.numMsgBlocks() < 2 {
+				_, _, err = fs.StoreMsg("foo", bc.hdr, msg, 0)
+				require_NoError(b, err)
+			}
+			require_NoError(b, fs.FlushAllPending())
+
+			mb := fs.getFirstBlock()
+			mb.mu.Lock()
+			defer mb.mu.Unlock()
+			for b.Loop() {
+				mb.clearCacheAndOffset()
+				if err := mb.loadMsgsWithLock(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // Based on TestNoRaceJetStreamConsumerFileStoreConcurrentDiskIO, a test that
 // was introduced together with the disk IO semaphore "dios".
 func BenchmarkFileStoreConsumerStoreConcurrentDiskIO(b *testing.B) {
@@ -9356,6 +10989,57 @@ func TestFileStoreRecoverFullStateDetectCorruptState(t *testing.T) {
 
 	err = fs.recoverFullState()
 	require_Error(t, err, errCorruptState)
+}
+
+func TestFileStoreRecoverFullStateBoundsCounts(t *testing.T) {
+	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	msg := []byte("abc")
+	for i := 1; i <= 10; i++ {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("foo.%d", i), nil, msg, 0)
+		require_NoError(t, err)
+	}
+
+	key := sha256.Sum256([]byte(cfg.Name))
+	hh, err := highwayhash.NewDigest64(key[:])
+	require_NoError(t, err)
+
+	for _, test := range []struct {
+		title  string
+		fields []uint64
+	}{
+		{"SubjectCount", []uint64{1 << 40}},
+		{"SubjectLen", []uint64{1, math.MaxInt64}},
+		{"BlockCount", []uint64{0, 1 << 62}},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			fs.Stop()
+
+			// Empty stream state, followed by the counts under test and some padding.
+			buf := []byte{fullStateMagic, fullStateVersion, 0, 0, 0, 0, 0, 0}
+			for _, f := range test.fields {
+				buf = binary.AppendUvarint(buf, f)
+			}
+			buf = append(buf, make([]byte, 32)...)
+			hh.Reset()
+			hh.Write(buf)
+			buf = hh.Sum(buf)
+			sfile := filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)
+			require_NoError(t, os.WriteFile(sfile, buf, defaultFilePerms))
+
+			// Must reject the state and rebuild from the blocks.
+			fs, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			state := fs.State()
+			require_Equal(t, state.Msgs, 10)
+			require_Equal(t, state.FirstSeq, 1)
+			require_Equal(t, state.LastSeq, 10)
+		})
+	}
 }
 
 func TestFileStoreResetConsumerToStreamState(t *testing.T) {
@@ -10048,6 +11732,36 @@ func TestFileStoreStoreRawMessageThrowsPermissionErrorIfFSModeReadOnly(t *testin
 		}
 	}
 	require_Error(t, err, os.ErrPermission)
+}
+
+func TestFileStoreSyncsNewDirectoriesWithSyncAlways(t *testing.T) {
+	if !canFsyncDirectories || os.Geteuid() == 0 {
+		t.Skip("Requires directory syncs and permission checks")
+	}
+
+	// A parent that can't be opened makes syncing the new directory's entry fail.
+	sd := t.TempDir()
+	require_NoError(t, os.Chmod(sd, 0o300))
+	t.Cleanup(func() { os.Chmod(sd, defaultDirPerms) })
+	fcfg := FileStoreConfig{StoreDir: filepath.Join(sd, "zzz"), SyncAlways: true}
+	cfg := StreamConfig{Name: "zzz", Storage: FileStorage}
+	_, err := newFileStore(fcfg, cfg)
+	require_Error(t, err, os.ErrPermission)
+	// The new directory is removed, so a retry creates and syncs it again.
+	_, err = os.Stat(fcfg.StoreDir)
+	require_True(t, os.IsNotExist(err))
+	require_NoError(t, os.Chmod(sd, defaultDirPerms))
+
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+	odir := filepath.Join(fcfg.StoreDir, consumerDir)
+	require_NoError(t, os.Chmod(odir, 0o300))
+	t.Cleanup(func() { os.Chmod(odir, defaultDirPerms) })
+	_, err = fs.ConsumerStore("C", time.Time{}, &ConsumerConfig{AckPolicy: AckExplicit})
+	require_Error(t, err, os.ErrPermission)
+	_, err = os.Stat(filepath.Join(odir, "C"))
+	require_True(t, os.IsNotExist(err))
 }
 
 func TestFileStoreWriteFullStateThrowsPermissionErrorIfFSModeReadOnly(t *testing.T) {
@@ -10824,6 +12538,16 @@ func TestFileStoreSubjectForSeq(t *testing.T) {
 
 	_, err = fs.SubjectForSeq(2)
 	require_Error(t, err, ErrStoreMsgNotFound)
+
+	// A deleted message is not found either.
+	_, _, err = fs.StoreMsg("foo.bar", nil, nil, 0)
+	require_NoError(t, err)
+	_, _, err = fs.StoreMsg("foo.baz", nil, nil, 0)
+	require_NoError(t, err)
+	_, err = fs.RemoveMsg(2)
+	require_NoError(t, err)
+	_, err = fs.SubjectForSeq(2)
+	require_Error(t, err, ErrStoreMsgNotFound)
 }
 
 func BenchmarkFileStoreSubjectAccesses(b *testing.B) {
@@ -10908,7 +12632,9 @@ func TestFileStoreNoPanicOnRecoverTTLWithCorruptBlocks(t *testing.T) {
 		hdr := genHeader(nil, JSMessageTTL, "1")
 		for i := range 3 {
 			if i > 0 {
+				fs.mu.Lock()
 				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
 				require_NoError(t, err)
 			}
 			_, _, err = fs.StoreMsg("foo", hdr, []byte("A"), 1)
@@ -11226,7 +12952,9 @@ func TestFileStoreCompressionAfterTruncate(t *testing.T) {
 					require_NoError(t, err)
 					require_False(t, compressed)
 
+					fs.mu.Lock()
 					_, err = fs.newMsgBlockForWrite()
+					fs.mu.Unlock()
 					require_NoError(t, err)
 
 					if fcfg.Compression != NoCompression {
@@ -11315,6 +13043,50 @@ func TestFileStoreCompressionAfterTruncate(t *testing.T) {
 	}
 }
 
+func TestFileStoreCompressionNotOnLastBlockAfterTruncate(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		for range 3 {
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+		}
+
+		// Truncating rolls to a new block for tombstones, but none are needed here.
+		// That block is removed again, so the first block is still the last block.
+		require_NoError(t, fs.Truncate(2))
+		fs.mu.RLock()
+		lmb, lblks := fs.lmb, len(fs.blks)
+		fs.mu.RUnlock()
+		require_Equal(t, lblks, 1)
+
+		// The compression started by rolling over could come in only now, it must leave the last block alone.
+		fs.compressRolledBlock(lmb)
+
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		before := fs.State()
+		require_Equal(t, before.Msgs, 3)
+
+		fs.Stop()
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		if state := fs.State(); !reflect.DeepEqual(state, before) {
+			t.Fatalf("Expected state\n of %+v, \ngot %+v", before, state)
+		}
+		for seq := uint64(1); seq <= 3; seq++ {
+			_, err = fs.LoadMsg(seq, nil)
+			require_NoError(t, err)
+		}
+	})
+}
+
 func TestFileStoreTruncateRemovedBlock(t *testing.T) {
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
@@ -11325,7 +13097,9 @@ func TestFileStoreTruncateRemovedBlock(t *testing.T) {
 
 		for i := range 3 {
 			if i > 0 {
+				fs.mu.Lock()
 				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
 				require_NoError(t, err)
 			}
 			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
@@ -11414,7 +13188,9 @@ func TestFileStoreAtomicEraseMsg(t *testing.T) {
 					smb := fs.getFirstBlock()
 					require_NotNil(t, smb)
 
+					fs.mu.Lock()
 					mb, err := fs.newMsgBlockForWrite()
+					fs.mu.Unlock()
 					require_NoError(t, err)
 					compressed, err := checkCompressed(mb)
 					require_NoError(t, err)
@@ -11515,7 +13291,9 @@ func TestFileStoreRemoveBlockWithStaleStreamState(t *testing.T) {
 
 		for i := range 3 {
 			if i > 0 {
+				fs.mu.Lock()
 				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
 				require_NoError(t, err)
 			}
 			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
@@ -11637,6 +13415,142 @@ func TestFileStoreMessageScheduleRecovered(t *testing.T) {
 		require_True(t, fs.scheduling != nil)
 		require_Len(t, len(fs.scheduling.schedules), 1)
 	})
+}
+
+func TestFileStoreMessageScheduleRecoveredAfterFire(t *testing.T) {
+	for _, test := range []struct {
+		title   string
+		restore func(fn string, stale []byte)
+	}{
+		// The state was last written before the schedule fired, like after an unclean shutdown.
+		{title: "Outdated", restore: func(fn string, stale []byte) { require_NoError(t, os.WriteFile(fn, stale, defaultFilePerms)) }},
+		{title: "Missing", restore: func(fn string, _ []byte) { require_NoError(t, os.Remove(fn)) }},
+		// Without the stream state, the blocks are indexed again to find the schedules.
+		{title: "OutdatedWithoutStreamState", restore: func(fn string, stale []byte) {
+			require_NoError(t, os.WriteFile(fn, stale, defaultFilePerms))
+			require_NoError(t, os.Remove(filepath.Join(filepath.Dir(fn), streamStreamStateFile)))
+		}},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			dir := t.TempDir()
+			// Small blocks, so the fired message is in a block without the schedule.
+			fcfg := FileStoreConfig{StoreDir: dir, BlockSize: 128}
+			cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Storage: FileStorage, AllowMsgSchedules: true}
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			hdr := genHeader(nil, JSSchedulePattern, "@every 1h")
+			hdr = genHeader(hdr, JSScheduleTarget, "foo.target")
+			_, _, err = fs.StoreMsg("foo.schedule", hdr, nil, 0)
+			require_NoError(t, err)
+			require_NoError(t, fs.Stop())
+
+			fn := filepath.Join(dir, msgDir, msgSchedulingStreamStateFile)
+			stale, err := os.ReadFile(fn)
+			require_NoError(t, err)
+
+			// The fired message moves the schedule to its next time.
+			fs, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			next := time.Now().Add(2 * time.Hour).UTC()
+			fired := genHeader(nil, JSScheduler, "foo.schedule")
+			fired = genHeader(fired, JSScheduleNext, next.Format(time.RFC3339Nano))
+			_, _, err = fs.StoreMsg("foo.target", fired, nil, 0)
+			require_NoError(t, err)
+			require_True(t, fs.numMsgBlocks() > 1)
+			require_NoError(t, fs.Stop())
+
+			test.restore(fn, stale)
+			fs, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer fs.Stop()
+			fs.mu.RLock()
+			defer fs.mu.RUnlock()
+			require_Equal(t, fs.scheduling.schedules["foo.schedule"].ts, next.UnixNano())
+		})
+	}
+}
+
+func TestFileStoreMessageScheduleReplacedAfterRecovery(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	dir := t.TempDir()
+	// Small blocks, so the replacing message is in a block without schedules.
+	fcfg := FileStoreConfig{StoreDir: dir, BlockSize: 128, srv: s}
+	cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Storage: FileStorage, AllowMsgSchedules: true}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	schedule := time.Now().Add(time.Second).Format(time.RFC3339Nano)
+	hdr := genHeader(nil, JSSchedulePattern, fmt.Sprintf("@at %s", schedule))
+	hdr = genHeader(hdr, JSScheduleTarget, "foo.target")
+	_, _, err = fs.StoreMsg("foo.schedule", hdr, nil, 0)
+	require_NoError(t, err)
+	require_NoError(t, fs.Stop())
+
+	fn := filepath.Join(dir, msgDir, msgSchedulingStreamStateFile)
+	stale, err := os.ReadFile(fn)
+	require_NoError(t, err)
+
+	// A plain message replaces the schedule.
+	fs, err = newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	_, _, err = fs.StoreMsg("foo.schedule", nil, []byte("replaced"), 0)
+	require_NoError(t, err)
+	require_True(t, fs.numMsgBlocks() > 1)
+	require_NoError(t, fs.Stop())
+
+	// The state was last written before the schedule was replaced, like after an unclean shutdown.
+	require_NoError(t, os.WriteFile(fn, stale, defaultFilePerms))
+	fs, err = newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+	ch := make(chan *inMsg, 1)
+	fs.mu.Lock()
+	fs.pmsgcb = func(im *inMsg) { ch <- im }
+	fs.mu.Unlock()
+
+	// The replaced schedule doesn't fire, and is removed.
+	require_NoChanRead(t, ch, 2*time.Second)
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	_, ok := fs.scheduling.schedules["foo.schedule"]
+	require_False(t, ok)
+}
+
+func TestFileStoreMessageScheduleKeptOnLoadError(t *testing.T) {
+	hdr := genHeader(nil, JSSchedulePattern, fmt.Sprintf("@at %s", time.Now().Format(time.RFC3339Nano)))
+	hdr = genHeader(hdr, JSScheduleTarget, "foo.target")
+	hdr = genHeader(hdr, JSScheduleSource, "foo.source")
+	errIO := errors.New("i/o error")
+
+	for _, test := range []struct {
+		title    string
+		schedErr error
+		srcErr   error
+		kept     bool
+	}{
+		{title: "ScheduleLoadError", schedErr: errIO, kept: true},
+		{title: "SourceLoadError", srcErr: errIO, kept: true},
+		{title: "ScheduleNotFound", schedErr: ErrStoreMsgNotFound},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			ms := newMsgScheduling(func() {})
+			ms.add(1, "foo.schedule", time.Now().Add(-time.Second).UnixNano())
+			msgs := ms.getScheduledMessages(func(subj string, smv *StoreMsg) (*StoreMsg, error) {
+				if subj == "foo.schedule" {
+					if test.schedErr != nil {
+						return nil, test.schedErr
+					}
+					return &StoreMsg{subj: subj, hdr: hdr, seq: 1}, nil
+				}
+				return nil, test.srcErr
+			})
+			require_Len(t, len(msgs), 0)
+			_, ok := ms.schedules["foo.schedule"]
+			require_Equal(t, ok, test.kept)
+			require_False(t, ms.isInflight("foo.schedule"))
+		})
+	}
 }
 
 func TestFileStoreMessageScheduleEncodeDecode(t *testing.T) {
@@ -12112,6 +14026,68 @@ func TestFileStoreSourcesRecoveredOneMessageAfterFlush(t *testing.T) {
 	require_Equal(t, fs.SourcesState()["ORIGIN > >"].Seq, last)
 }
 
+func TestFileStorePerMessageStateIndexWrittenWithoutNewMessages(t *testing.T) {
+	tests := []struct {
+		title  string
+		file   string
+		enable func(cfg *StreamConfig)
+	}{
+		{
+			title:  "Sources",
+			file:   sourcesStreamStateFile,
+			enable: func(cfg *StreamConfig) { cfg.Sources = []*StreamSource{{Name: "ORIGIN"}} },
+		},
+		{
+			title:  "TTL",
+			file:   filepath.Join(msgDir, ttlStreamStateFile),
+			enable: func(cfg *StreamConfig) { cfg.AllowMsgTTL = true },
+		},
+		{
+			title:  "Schedules",
+			file:   filepath.Join(msgDir, msgSchedulingStreamStateFile),
+			enable: func(cfg *StreamConfig) { cfg.AllowMsgSchedules = true },
+		},
+	}
+	for _, test := range tests {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/Restart=%v", test.title, restart), func(t *testing.T) {
+				dir := t.TempDir()
+				fcfg := FileStoreConfig{StoreDir: dir}
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+
+				fs, err := newFileStore(fcfg, cfg)
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+				require_NoError(t, fs.forceWriteFullState())
+
+				test.enable(&cfg)
+				if restart {
+					require_NoError(t, fs.Stop())
+					fs, err = newFileStore(fcfg, cfg)
+					require_NoError(t, err)
+				} else {
+					require_NoError(t, fs.UpdateConfig(&cfg))
+				}
+				// Nothing else is stored before stopping.
+				require_NoError(t, fs.Stop())
+
+				_, err = os.Stat(filepath.Join(dir, test.file))
+				require_NoError(t, err)
+
+				// The index is current, so the next start has nothing to scan or write.
+				fs, err = newFileStore(fcfg, cfg)
+				require_NoError(t, err)
+				defer fs.Stop()
+				fs.mu.RLock()
+				dirty := fs.dirty
+				fs.mu.RUnlock()
+				require_Equal(t, dirty, 0)
+			})
+		}
+	}
+}
+
 func TestFileStoreSourcesRecoveredFromPre210Header(t *testing.T) {
 	dir := t.TempDir()
 	fcfg := FileStoreConfig{StoreDir: dir}
@@ -12150,6 +14126,150 @@ func TestFileStoreSourcesRecoveredFromPre210Header(t *testing.T) {
 	defer fs.Stop()
 
 	require_Equal(t, fs.SourcesState()["ORIGIN > >"].Seq, last)
+}
+
+func TestFileStoreSourcesBackwardScanSkipsUnmatchedFilter(t *testing.T) {
+	origin1 := &StreamSource{Name: "ORIGIN1", FilterSubject: "s1.>"}
+	origin2 := &StreamSource{Name: "ORIGIN2", FilterSubject: "s2.>"}
+	origin3 := &StreamSource{Name: "ORIGIN3", FilterSubject: "s1.>"}
+	for _, test := range []struct {
+		title       string
+		removeIndex bool
+		source      *StreamSource
+		walkAll     bool
+	}{
+		// Adding a source with nothing stored for it.
+		{title: "AddedSource", source: origin2},
+		// Starting without the sources index, as on the first start after an upgrade.
+		// ORIGIN1 resolves in the last block, then only ORIGIN2 is left.
+		{title: "MissingIndex", removeIndex: true, source: origin2},
+		// The filter matches stored subjects, but all carry ORIGIN1's header, so it walks every block.
+		{title: "MatchingSubjects", source: origin3, walkAll: true},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			dir := t.TempDir()
+			fcfg := FileStoreConfig{StoreDir: dir, BlockSize: 256}
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage, Sources: []*StreamSource{origin1}}
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			for i := range 100 {
+				hdr := genHeader(nil, JSStreamSource, fmt.Sprintf("ORIGIN1 %d s1.> > s1.x", i+1))
+				_, _, err = fs.StoreMsg("s1.x", hdr, nil, 0)
+				require_NoError(t, err)
+			}
+			require_True(t, fs.numMsgBlocks() >= 10)
+
+			// Restart, so the per-block subject state is no longer in memory.
+			require_NoError(t, fs.Stop())
+			if test.removeIndex {
+				require_NoError(t, os.Remove(filepath.Join(dir, sourcesStreamStateFile)))
+				cfg.Sources = append(cfg.Sources, test.source)
+			}
+			fs, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer fs.Stop()
+			if !test.removeIndex {
+				cfg.Sources = append(cfg.Sources, test.source)
+				require_NoError(t, fs.UpdateConfig(&cfg))
+			}
+			state := fs.SourcesState()
+			require_Equal(t, state[origin1.composeIName()].Seq, 100)
+			require_Equal(t, state[test.source.composeIName()].Seq, 0)
+
+			var loaded int
+			fs.mu.RLock()
+			for _, mb := range fs.blks {
+				mb.mu.Lock()
+				if !mb.fssNotLoaded() {
+					loaded++
+				}
+				mb.mu.Unlock()
+			}
+			fs.mu.RUnlock()
+			if test.walkAll {
+				require_Equal(t, loaded, fs.numMsgBlocks())
+			} else {
+				require_True(t, loaded <= 1)
+			}
+		})
+	}
+}
+
+func TestFileStoreLoadPrevMsgSkipsBlocks(t *testing.T) {
+	run := func(t *testing.T, filters []string, removeLast bool) {
+		fcfg := FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 256}
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage}
+		fs, err := newFileStore(fcfg, cfg)
+		require_NoError(t, err)
+		for i := range 100 {
+			subj := "foo.b"
+			if i == 30 || i == 60 {
+				subj = "foo.a"
+			}
+			_, _, err = fs.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+		}
+		require_True(t, fs.numMsgBlocks() >= 10)
+		// Leaves psim's last block for "foo.a" pointing past its last message.
+		if removeLast {
+			_, err = fs.RemoveMsg(61)
+			require_NoError(t, err)
+		}
+
+		// Restart, so the per-block subject state is no longer in memory.
+		require_NoError(t, fs.Stop())
+		fs, err = newFileStore(fcfg, cfg)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// A single filter goes through LoadPrevMsg, multiple through loadPrevMsgMultiLocked.
+		sl := gsl.NewSimpleSublist()
+		for _, filter := range filters {
+			require_NoError(t, sl.Insert(filter, struct{}{}))
+		}
+		var smv StoreMsg
+		var got []uint64
+		for start := uint64(100); ; {
+			_, seq, err := fs.LoadPrevMsgMulti(sl, start, &smv)
+			if err == ErrStoreEOF {
+				break
+			}
+			require_NoError(t, err)
+			got = append(got, seq)
+			start = seq - 1
+		}
+		if removeLast {
+			require_True(t, slices.Equal(got, []uint64{31}))
+			return
+		}
+		require_True(t, slices.Equal(got, []uint64{61, 31}))
+
+		// The blocks between the last match and the last block were skipped.
+		fs.mu.RLock()
+		defer fs.mu.RUnlock()
+		bi, _ := fs.selectMsgBlockWithIndex(61)
+		require_True(t, bi < len(fs.blks)-2)
+		for _, mb := range fs.blks[bi+1 : len(fs.blks)-1] {
+			mb.mu.Lock()
+			notLoaded := mb.fssNotLoaded()
+			mb.mu.Unlock()
+			require_True(t, notLoaded)
+		}
+	}
+	for _, test := range []struct {
+		title   string
+		filters []string
+	}{
+		{title: "Literal", filters: []string{"foo.a"}},
+		{title: "Wildcard", filters: []string{"*.a"}},
+		{title: "Multi", filters: []string{"foo.a", "foo.c"}},
+	} {
+		for _, removeLast := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/RemoveLast=%v", test.title, removeLast), func(t *testing.T) {
+				run(t, test.filters, removeLast)
+			})
+		}
+	}
 }
 
 func TestFileStoreCorruptedNonOrderedSequences(t *testing.T) {
@@ -12364,7 +14484,9 @@ func TestFileStoreEraseMsgDoesNotLoseTombstonesInEmptyBlock(t *testing.T) {
 		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
 		require_NoError(t, err)
 
+		fs.mu.Lock()
 		mb, err := fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
 		require_NoError(t, err)
 
 		secret := []byte("secret!")
@@ -12475,6 +14597,57 @@ func TestFileStoreTombstonesNoFirstSeqRollback(t *testing.T) {
 	})
 }
 
+func TestFileStoreTombstonesRemoveBlockKeepsLastMsg(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		remove uint64
+	}{
+		{"LastStored", 29},
+		{"LastRemoved", 30},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				fcfg.BlockSize = 10 * 33 // 10 messages per block.
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+				created := time.Now()
+				fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				for range 30 {
+					_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+					require_NoError(t, err)
+				}
+
+				// The tombstones spill over into multiple blocks after the last message.
+				for seq := uint64(1); seq <= test.remove; seq++ {
+					_, err = fs.RemoveMsg(seq)
+					require_NoError(t, err)
+				}
+
+				// Syncing removes the blocks only holding tombstones that are no longer needed.
+				fs.syncBlocks()
+
+				before := fs.State()
+				require_Equal(t, before.Msgs, 30-test.remove)
+				require_Equal(t, before.LastSeq, 30)
+
+				// Make sure we can recover properly with no index.db present.
+				fs.Stop()
+				os.Remove(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
+
+				fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				if state := fs.State(); !reflect.DeepEqual(state, before) {
+					t.Fatalf("Expected state\n of %+v, \ngot %+v without index.db state", before, state)
+				}
+			})
+		})
+	}
+}
+
 func TestFileStoreTombstonesSelectNextFirstCleanup(t *testing.T) {
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		fcfg.BlockSize = 10 * 33 // 10 messages per block.
@@ -12495,7 +14668,9 @@ func TestFileStoreTombstonesSelectNextFirstCleanup(t *testing.T) {
 			require_NoError(t, err)
 		}
 
+		fs.mu.Lock()
 		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
 		require_NoError(t, err)
 		for i := 0; i < 50; i++ {
 			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
@@ -12554,7 +14729,9 @@ func TestFileStoreTombstonesSelectNextFirstCleanupOnRecovery(t *testing.T) {
 			require_NoError(t, err)
 		}
 
+		fs.mu.Lock()
 		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
 		require_NoError(t, err)
 		for i := 0; i < 50; i++ {
 			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
@@ -12907,7 +15084,9 @@ func TestFileStoreMissingDeletesAfterCompact(t *testing.T) {
 
 		// We'll compact the deletes later, but shouldn't be lmb.
 		fmb := fs.getFirstBlock()
+		fs.mu.Lock()
 		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
 		require_NoError(t, err)
 
 		// Confirm the block's state.
@@ -13025,7 +15204,9 @@ func TestFileStoreEmptyBlockContainsPriorTombstones(t *testing.T) {
 		require_NoError(t, err)
 
 		// 2.blk
+		fs.mu.Lock()
 		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
 		require_NoError(t, err)
 		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
 		require_NoError(t, err)
@@ -13093,6 +15274,455 @@ func TestFileStoreEmptyBlockContainsPriorTombstones(t *testing.T) {
 	})
 }
 
+func TestFileStoreEmptyBlockContainsPriorTombstonesRemovedMsgs(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		purge    bool
+		last     bool
+		outdated bool
+	}{
+		{"RemoveMsg", false, false, false},
+		{"RemoveMsgLastBlock", false, true, false},
+		{"RemoveMsgOutdatedIndex", false, false, true},
+		{"PurgeEx", true, false, false},
+		{"PurgeExLastBlock", true, true, false},
+		{"PurgeExOutdatedIndex", true, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo", "bar"}, Storage: FileStorage}
+				created := time.Now()
+				fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				// 1.blk
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+
+				// 2.blk, also holds the tombstone for a message in 1.blk.
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg("bar", nil, nil, 0)
+				require_NoError(t, err)
+				_, err = fs.RemoveMsg(2)
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg("bar", nil, nil, 0)
+				require_NoError(t, err)
+
+				// 3.blk
+				if !test.last {
+					fs.mu.Lock()
+					_, err = fs.newMsgBlockForWrite()
+					fs.mu.Unlock()
+					require_NoError(t, err)
+					_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+					require_NoError(t, err)
+				}
+
+				// Leave only a single message in 2.blk.
+				if !test.purge {
+					_, err = fs.RemoveMsg(4)
+					require_NoError(t, err)
+				}
+
+				// Keep the index.db as of now, it's outdated once 2.blk is emptied.
+				ifn := filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)
+				var index []byte
+				if test.outdated {
+					require_NoError(t, fs.forceWriteFullState())
+					index, err = os.ReadFile(ifn)
+					require_NoError(t, err)
+				}
+
+				// Emptying 2.blk doesn't remove it, since it holds a prior tombstone.
+				if test.purge {
+					purged, err := fs.PurgeEx("bar", 0, 0)
+					require_NoError(t, err)
+					require_Equal(t, purged, 2)
+				} else {
+					_, err = fs.RemoveMsg(3)
+					require_NoError(t, err)
+				}
+				before := fs.State()
+				require_True(t, slices.Equal(before.Deleted, []uint64{2, 3, 4}))
+
+				fs.Stop()
+				if test.outdated {
+					// Simulate a crash before the index.db was written again, it must not be used as is.
+					require_NoError(t, os.WriteFile(ifn, index, defaultFilePerms))
+				} else {
+					// The removed messages must not come back when recovering with no index.db present.
+					os.Remove(ifn)
+				}
+
+				fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				if state := fs.State(); !reflect.DeepEqual(state, before) {
+					t.Fatalf("Expected state\n of %+v, \ngot %+v after recovery", before, state)
+				}
+			})
+		})
+	}
+}
+
+func TestFileStoreEmptyBlockContainsPriorTombstonesRecoverFullState(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// 1.blk
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+
+		// 2.blk
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		_, err = fs.RemoveMsg(2)
+		require_NoError(t, err)
+		_, err = fs.RemoveMsg(3) // Will create a new lmb with this as tombstone.
+		require_NoError(t, err)
+
+		before := fs.State()
+		require_Equal(t, before.Msgs, 1)
+		require_Equal(t, before.FirstSeq, 1)
+		require_Equal(t, before.LastSeq, 3)
+		require_True(t, slices.Equal(before.Deleted, []uint64{2, 3}))
+
+		fs.mu.RLock()
+		lblks := len(fs.blks)
+		fs.mu.RUnlock()
+		require_Equal(t, lblks, 3)
+
+		// Recover from index.db, the empty 2.blk must still be tracked as it contains a prior tombstone.
+		fs.Stop()
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		if state := fs.State(); !reflect.DeepEqual(state, before) {
+			t.Fatalf("Expected state\n of %+v, \ngot %+v with index.db state", before, state)
+		}
+
+		// Truncating must also remove 2.blk, otherwise its tombstone and messages linger on disk.
+		require_NoError(t, fs.Truncate(1))
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+
+		before = fs.State()
+		require_Equal(t, before.Msgs, 2)
+		require_Equal(t, before.FirstSeq, 1)
+		require_Equal(t, before.LastSeq, 2)
+
+		// Make sure we can recover properly with no index.db present.
+		fs.Stop()
+		os.Remove(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
+
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		if state := fs.State(); !reflect.DeepEqual(state, before) {
+			t.Fatalf("Expected state\n of %+v, \ngot %+v without index.db state", before, state)
+		}
+
+		// The new message must not be removed by the old tombstone.
+		_, err = fs.LoadMsg(2, nil)
+		require_NoError(t, err)
+		_, err = fs.LoadMsg(3, nil)
+		require_Error(t, err, ErrStoreEOF)
+	})
+}
+
+func TestFileStoreRecoverFullStateMissingEmptyBlock(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// 1.blk
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+
+		// 2.blk
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		_, err = fs.RemoveMsg(2)
+		require_NoError(t, err)
+		_, err = fs.RemoveMsg(3) // Will create a new lmb with this as tombstone.
+		require_NoError(t, err)
+
+		before := fs.State()
+		require_True(t, slices.Equal(before.Deleted, []uint64{2, 3}))
+
+		// Simulate the empty block being removed after index.db was written.
+		fs.Stop()
+		require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, fmt.Sprintf(blkScan, 2))))
+
+		// The empty block should be dropped, instead of rebuilding without index.db.
+		// A rebuild would bring back the second message, since the tombstone is gone.
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		if state := fs.State(); !reflect.DeepEqual(state, before) {
+			t.Fatalf("Expected state\n of %+v, \ngot %+v with index.db state", before, state)
+		}
+
+		fs.mu.RLock()
+		lblks, dirty := len(fs.blks), fs.dirty
+		fs.mu.RUnlock()
+		require_Equal(t, lblks, 2)
+		require_True(t, dirty > 0)
+	})
+}
+
+func TestFileStoreKeepsTombstoneForMsgStoredInPriorBlock(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		ownBlock   bool // The first message is removed while 1.blk is the last block, storing its tombstone itself.
+		compact    bool // 1.blk is compacted, so the first message is no longer stored.
+		restart    bool // Restart before emptying 2.blk, so the stored range of 1.blk is unknown.
+		load       bool // Load 1.blk after restarting, so its stored range is known again.
+		syncBlocks bool // Compact the block holding the tombstone like syncBlocks does.
+	}{
+		{name: "RemoveMsg"},
+		{name: "SyncBlocks", syncBlocks: true},
+		{name: "Restart", restart: true},
+		{name: "RestartLoaded", restart: true, load: true},
+		{name: "Compacted", compact: true},
+		{name: "CompactedRestartLoaded", compact: true, restart: true, load: true},
+		{name: "OwnBlock", ownBlock: true, syncBlocks: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+				created := time.Now()
+				fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer func() { fs.Stop() }()
+
+				restart := func(rebuild bool) {
+					fs.Stop()
+					if rebuild {
+						os.Remove(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
+					}
+					fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+					require_NoError(t, err)
+				}
+
+				// Compacting directly, since syncBlocks only compacts depending on the compressed size.
+				compact := func(index uint32, withFloor bool) {
+					fs.mu.RLock()
+					defer fs.mu.RUnlock()
+					var floor uint64
+					var fsDmap *interiorDeletes
+					if withFloor {
+						floor, fsDmap = fs.state.FirstSeq, deleteMap(fs.blks)
+					}
+					mb := fs.bim[index]
+					require_NotNil(t, mb)
+					mb.mu.Lock()
+					defer mb.mu.Unlock()
+					require_NoError(t, mb.compactWithFloor(floor, fsDmap))
+				}
+
+				// 1.blk
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+				// Removing the first message only moves the first seq up, it stays in 1.blk on disk.
+				removeFirst := func() {
+					_, err = fs.RemoveMsg(1)
+					require_NoError(t, err)
+				}
+				if test.ownBlock {
+					removeFirst()
+				}
+
+				// 2.blk
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+				if !test.ownBlock {
+					removeFirst()
+				}
+
+				// 3.blk
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+
+				if test.compact {
+					compact(1, false)
+				}
+				if test.restart {
+					restart(false)
+				}
+				if test.load {
+					_, err = fs.LoadMsg(2, nil)
+					require_NoError(t, err)
+				}
+
+				// Emptying 2.blk must keep it if it holds the tombstone for a stored message.
+				_, err = fs.RemoveMsg(3)
+				require_NoError(t, err)
+
+				// Compacting must not drop that tombstone either.
+				if test.syncBlocks {
+					if test.ownBlock {
+						compact(1, true)
+					} else {
+						compact(2, true)
+					}
+				}
+
+				// The tombstone must only be kept while the first message is still stored.
+				var kept bool
+				fs.mu.RLock()
+				for _, mb := range fs.blks {
+					for _, tomb := range mb.tombs() {
+						kept = kept || tomb.seq == 1
+					}
+				}
+				fs.mu.RUnlock()
+				require_Equal(t, kept, !test.ownBlock && !test.compact)
+
+				before := fs.State()
+				require_Equal(t, before.Msgs, 2)
+				require_Equal(t, before.FirstSeq, 2)
+				require_True(t, slices.Equal(before.Deleted, []uint64{3}))
+
+				// Make sure we can recover properly with no index.db present.
+				restart(true)
+
+				if state := fs.State(); !reflect.DeepEqual(state, before) {
+					t.Fatalf("Expected state\n of %+v, \ngot %+v without index.db state", before, state)
+				}
+
+				// The first message must not come back.
+				_, err = fs.LoadMsg(1, nil)
+				require_Error(t, err, ErrStoreMsgNotFound, errDeletedMsg)
+			})
+		})
+	}
+}
+
+func TestFileStoreRecoverFullStateStoredBelowFirst(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		unknown bool // Recover from an older index.db, where the lowest stored sequence is unknown.
+	}{
+		{name: "Known"},
+		{name: "Unknown", unknown: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+				created := time.Now()
+				fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				// 1.blk to 4.blk, with two messages each except the last.
+				for i := range 4 {
+					if i > 0 {
+						fs.mu.Lock()
+						_, err = fs.newMsgBlockForWrite()
+						fs.mu.Unlock()
+						require_NoError(t, err)
+					}
+					for range min(2, 4-i) {
+						_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+						require_NoError(t, err)
+					}
+				}
+
+				// Simulate an older index.db, where this is unknown.
+				if test.unknown {
+					fs.mu.RLock()
+					for _, mb := range fs.blks {
+						atomic.StoreUint64(&mb.rfseq, 0)
+					}
+					fs.mu.RUnlock()
+				}
+
+				// Recover from index.db, without loading any of the blocks after.
+				fs.Stop()
+				fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				// What's stored on disk below the first must still be known for 3.blk, unless it was unknown.
+				fs.mu.RLock()
+				mb1, mb3 := fs.bim[1], fs.bim[3]
+				fs.mu.RUnlock()
+				if test.unknown {
+					require_Equal(t, atomic.LoadUint64(&mb3.rfseq), 0)
+				} else {
+					require_Equal(t, atomic.LoadUint64(&mb3.rfseq), 5)
+				}
+
+				// Remove all of 2.blk, the tombstones go into 4.blk.
+				_, err = fs.RemoveMsg(3)
+				require_NoError(t, err)
+				_, err = fs.RemoveMsg(4)
+				require_NoError(t, err)
+
+				// 5.blk
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+				// 4.blk now only contains the tombstones for 2.blk, which are no longer needed.
+				_, err = fs.RemoveMsg(7)
+				require_NoError(t, err)
+
+				// Syncing resolves what's unknown before compacting.
+				fs.syncBlocks()
+				fs.mu.RLock()
+				_, ok := fs.bim[4]
+				fs.mu.RUnlock()
+				require_Equal(t, atomic.LoadUint64(&mb1.rfseq), 1)
+				require_Equal(t, atomic.LoadUint64(&mb3.rfseq), 5)
+				require_False(t, ok)
+			})
+		})
+	}
+}
+
 func TestFileStoreCompactTombstonesBelowFirstSeq(t *testing.T) {
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
@@ -13110,7 +15740,9 @@ func TestFileStoreCompactTombstonesBelowFirstSeq(t *testing.T) {
 		require_NoError(t, err)
 
 		// 2.blk
+		fs.mu.Lock()
 		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
 		require_NoError(t, err)
 		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
 		require_NoError(t, err)
@@ -13152,7 +15784,9 @@ func TestFileStoreCompactTombstonesBelowFirstSeq(t *testing.T) {
 		require_Equal(t, priorTombs, 0)
 
 		// Make sure we have a new last block such that we can compact.
+		fs.mu.Lock()
 		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
 		require_NoError(t, err)
 
 		lmb.mu.RLock()
@@ -13843,7 +16477,9 @@ func TestFileStoreLoadNextMsgSkipAhead(t *testing.T) {
 				_, _, err = fs.StoreMsg(subj, nil, nil, 0)
 				require_NoError(t, err)
 				if (i+1)%2 == 0 {
+					fs.mu.Lock()
 					_, err = fs.newMsgBlockForWrite()
+					fs.mu.Unlock()
 					require_NoError(t, err)
 				}
 			}
@@ -13896,6 +16532,84 @@ func TestFileStoreLoadNextMsgSkipAhead(t *testing.T) {
 	}
 }
 
+func TestFileStoreLoadNextMsgSkipCheckNotOnSecondToLastBlock(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo.>"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	// The filtered subject first appears at the head of the stream, so psim's fblk
+	// for it points at the first block, like long-lived subjects in a stream with MaxAge.
+	_, _, err = fs.StoreMsg("foo.a1.b.c0.d.e.hit", nil, nil, 0)
+	require_NoError(t, err)
+
+	// Just under the subject count where the single wildcard check is skipped.
+	const filler = 60_000
+	for i := range filler {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("foo.a%d.b.%d.d.e.row", i%50, i), nil, nil, 0)
+		require_NoError(t, err)
+	}
+
+	// A caught-up consumer resumes from a sequence in the second-to-last block,
+	// and the next message for it lands in the last block.
+	fs.mu.Lock()
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	start, _, err := fs.StoreMsg("foo.a2.b.other.d.e.row", nil, nil, 0)
+	require_NoError(t, err)
+	fs.mu.Lock()
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	target, _, err := fs.StoreMsg("foo.a1.b.c0.d.e.hit", nil, nil, 0)
+	require_NoError(t, err)
+
+	fs.mu.RLock()
+	psimSize, nblks := fs.psim.Size(), len(fs.blks)
+	bi, _ := fs.selectMsgBlockWithIndex(start)
+	fs.mu.RUnlock()
+	require_True(t, psimSize < 64*1024)
+	require_Equal(t, bi, nblks-2)
+
+	sl := gsl.NewSublist[struct{}]()
+	for i := range 45 {
+		require_NoError(t, sl.Insert(fmt.Sprintf("foo.*.*.c%d.*.e.>", i), struct{}{}))
+	}
+
+	for _, test := range []struct {
+		title string
+		load  func(smp *StoreMsg) (*StoreMsg, uint64, error)
+	}{
+		// The selective token comes last, so matching this filter visits every subject.
+		{"Wildcard", func(smp *StoreMsg) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsg("foo.*.*.*.*.*.hit", true, start, smp)
+		}},
+		// Wildcards come before the selective token, so the intersect can't prune early.
+		{"Multi", func(smp *StoreMsg) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsgMulti(sl, start, smp)
+		}},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			// Take the fastest of a few calls so scheduling noise can't fail the test.
+			var smv StoreMsg
+			took := time.Duration(math.MaxInt64)
+			for range 5 {
+				s := time.Now()
+				sm, _, err := test.load(&smv)
+				elapsed := time.Since(s)
+				require_NoError(t, err)
+				require_Equal(t, sm.seq, target)
+				took = min(took, elapsed)
+			}
+			t.Logf("Load took %v with %d subjects", took, psimSize)
+			// Only the last block is left to scan, so this should not cost anything near a psim walk.
+			require_LessThan(t, took, time.Millisecond)
+		})
+	}
+}
+
 func TestFileStoreLoadNextMsgMultiSkipAhead(t *testing.T) {
 	test := func(t *testing.T, headStart, singleSubjPerBlock bool) {
 		testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
@@ -13912,7 +16626,9 @@ func TestFileStoreLoadNextMsgMultiSkipAhead(t *testing.T) {
 				_, _, err = fs.StoreMsg(subj, nil, nil, 0)
 				require_NoError(t, err)
 				if (i+1)%2 == 0 {
+					fs.mu.Lock()
 					_, err = fs.newMsgBlockForWrite()
+					fs.mu.Unlock()
 					require_NoError(t, err)
 				}
 			}
@@ -13994,7 +16710,9 @@ func BenchmarkFileStoreCheckSkipFirstBlockMultiTippingPoint(b *testing.B) {
 				_, _, err = fs.StoreMsg("foo.fill", nil, msg, 0)
 				require_NoError(b, err)
 				if i < fillerBlocks-1 {
+					fs.mu.Lock()
 					_, err = fs.newMsgBlockForWrite()
+					fs.mu.Unlock()
 					require_NoError(b, err)
 				}
 			}
@@ -14458,7 +17176,9 @@ func TestFileStoreDeleteBlocksWithManyEmptyBlocks(t *testing.T) {
 	// *.blk, tombstone for 1.blk + 2 msgs
 	// every next block adds 2 tombstones for the previous block
 	for i := range 5 {
+		fs.mu.Lock()
 		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
 		require_NoError(t, err)
 
 		// Every iteration will remove one message from 1.blk
@@ -14571,7 +17291,9 @@ func TestFileStoreSelectMsgBlockBinarySearch(t *testing.T) {
 
 		for i := range 33 {
 			if i > 0 {
+				fs.mu.Lock()
 				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
 				require_NoError(t, err)
 			}
 			for range 2 {
@@ -14580,7 +17302,9 @@ func TestFileStoreSelectMsgBlockBinarySearch(t *testing.T) {
 			}
 			if i == 15 {
 				for _, seq := range []uint64{2, 5} {
+					fs.mu.Lock()
 					_, err = fs.newMsgBlockForWrite()
+					fs.mu.Unlock()
 					require_NoError(t, err)
 					_, err = fs.RemoveMsg(seq)
 					require_NoError(t, err)
@@ -14847,7 +17571,9 @@ func TestFileStoreRemoveMsgsInRangeWithTombstones(t *testing.T) {
 	}
 
 	// Block 2: [5,8]
+	fs.mu.Lock()
 	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
 	require_NoError(t, err)
 	for range 4 {
 		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
@@ -14855,7 +17581,9 @@ func TestFileStoreRemoveMsgsInRangeWithTombstones(t *testing.T) {
 	}
 
 	// Block 3 [9,12] - tombs {4,3,2,10}
+	fs.mu.Lock()
 	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
 	require_NoError(t, err)
 	for range 4 {
 		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
@@ -14868,7 +17596,9 @@ func TestFileStoreRemoveMsgsInRangeWithTombstones(t *testing.T) {
 	fs.RemoveMsg(10)
 
 	// Block 4 [13, 16] - tombs {14,15}
+	fs.mu.Lock()
 	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
 	require_NoError(t, err)
 	for range 4 {
 		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
@@ -14878,7 +17608,9 @@ func TestFileStoreRemoveMsgsInRangeWithTombstones(t *testing.T) {
 	fs.RemoveMsg(15)
 
 	// Block 5 [17,17]
+	fs.mu.Lock()
 	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
 	require_NoError(t, err)
 	for range 4 {
 		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
@@ -14919,7 +17651,7 @@ func TestFileStoreRemoveMsgsInRangeWithTombstones(t *testing.T) {
 
 	checkBlock(fs.blks[0], 1, 4, nil)
 	checkBlock(fs.blks[1], 13, 12, []uint64{4, 3, 2, 10})
-	checkBlock(fs.blks[2], 18, 20, []uint64{9, 11, 17})
+	checkBlock(fs.blks[2], 18, 20, []uint64{9, 11, 12, 17})
 
 	// Remove everything (past the last sequence)
 	fs.removeMsgsInRange(1, 100, false, nil)
@@ -14966,6 +17698,124 @@ func TestFileStoreCorrectChecksumAfterTruncate(t *testing.T) {
 	})
 }
 
+func TestFileStoreTruncateCompressedBlockAfterRestart(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// 1.blk
+		for range 2 {
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+		}
+
+		// 2.blk
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+
+		// Make sure 1.blk is compressed on disk, instead of waiting for the async compression.
+		smb := fs.getFirstBlock()
+		smb.mu.Lock()
+		err = smb.recompressOnDiskIfNeeded()
+		smb.mu.Unlock()
+		require_NoError(t, err)
+
+		// After a restart, the block must still be known to be compressed.
+		fs.Stop()
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// Truncating must not cut the compressed block at an uncompressed offset.
+		require_NoError(t, fs.Truncate(1))
+		before := fs.State()
+		require_Equal(t, before.Msgs, 1)
+		require_Equal(t, before.LastSeq, 1)
+		_, err = fs.LoadMsg(1, nil)
+		require_NoError(t, err)
+
+		fs.Stop()
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		if state := fs.State(); !reflect.DeepEqual(state, before) {
+			t.Fatalf("Expected state\n of %+v, \ngot %+v", before, state)
+		}
+		_, err = fs.LoadMsg(1, nil)
+		require_NoError(t, err)
+	})
+}
+
+func TestFileStoreRecoverCompressedLastBlockNotWrittenTo(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// 1.blk
+		for range 2 {
+			_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+		}
+
+		// 2.blk
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+
+		// Make sure 1.blk is compressed on disk, instead of waiting for the async compression.
+		smb := fs.getFirstBlock()
+		smb.mu.Lock()
+		err = smb.recompressOnDiskIfNeeded()
+		smb.mu.Unlock()
+		require_NoError(t, err)
+
+		// Simulate a crash right after rolling over, nothing was flushed to 2.blk yet.
+		// The index.db would be from before that, so can't be used either.
+		fs.Stop()
+		mdir := filepath.Join(fcfg.StoreDir, msgDir)
+		require_NoError(t, os.Truncate(filepath.Join(mdir, fmt.Sprintf(blkScan, 2)), 0))
+		require_NoError(t, os.Remove(filepath.Join(mdir, streamStreamStateFile)))
+
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+		require_Equal(t, fs.State().Msgs, 2)
+
+		// The empty 2.blk is gone, but new messages must not be appended to the compressed 1.blk.
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		before := fs.State()
+		require_Equal(t, before.Msgs, 3)
+
+		fs.Stop()
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		if state := fs.State(); !reflect.DeepEqual(state, before) {
+			t.Fatalf("Expected state\n of %+v, \ngot %+v", before, state)
+		}
+		for seq := uint64(1); seq <= 3; seq++ {
+			_, err = fs.LoadMsg(seq, nil)
+			require_NoError(t, err)
+		}
+	})
+}
+
 func TestFileStoreRecoverTTLAndScheduleStateAndCounters(t *testing.T) {
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		created := time.Now()
@@ -15004,6 +17854,92 @@ func TestFileStoreRecoverTTLAndScheduleStateAndCounters(t *testing.T) {
 		require_Equal(t, ttls, 1)
 		require_Equal(t, schedules, 1)
 	})
+}
+
+func TestFileStoreHasTTLAndScheduleHeaders(t *testing.T) {
+	check := func(t *testing.T, hdr []byte) {
+		t.Helper()
+		hasTTL, hasSchedule := hasTTLAndScheduleHeaders(hdr)
+		require_Equal(t, hasTTL, bytes.Contains(hdr, []byte("\r\n"+JSMessageTTL+":")))
+		// Any key starting with Nats-Schedule counts, to include Nats-Scheduler and Nats-Schedule-Next.
+		require_Equal(t, hasSchedule, bytes.Contains(hdr, []byte("\r\n"+JSSchedulePattern)))
+	}
+	for i, hdr := range []string{
+		"",
+		"NATS/1.0\r\n\r\n",
+		"NATS/1.0\r\nNats-Msg-Id: abc\r\n\r\n",
+		"NATS/1.0\r\nNats-TTL: 5s\r\n\r\n",
+		"NATS/1.0\r\nNats-TTL:5s\r\n\r\n",
+		"NATS/1.0\r\nNats-TTL:   \r\n\r\n",
+		"NATS/1.0\r\nNats-TTL:\r\nNats-TTL: 5s\r\n\r\n",
+		"NATS/1.0\r\nNats-Schedule: @every 1s\r\n\r\n",
+		"NATS/1.0\r\nNats-Schedule-TTL: 5s\r\nNats-Schedule-Target: foo\r\n\r\n",
+		"NATS/1.0\r\nNats-Msg-Id: Nats-TTL: 5s\r\n\r\n",
+		"NATS/1.0\r\nnats-ttl: 5s\r\n\r\n",
+		"NATS/1.0\r\nX-Nats-TTL: 5s\r\n\r\n",
+		"NATS/1.0\r\nNats-Schedule: @every 1s\r\nNats-Msg-Id: abc\r\nNats-TTL: 5s\r\n\r\n",
+		"NATS/1.0\r\nNats-TTL: 5s",
+		"NATS/1.0\r\nNats-TTL: \r",
+		"NATS/1.0\r\nNats-TTL:",
+		"NATS/1.0\r\nNats-TTL",
+		"NATS/1.0\r\nNats-",
+		"NATS/1.0\r\nNats-TTLNats-TTL\r\nNats-TTL: 5s\r\n\r\n",
+		"NATS/1.0\r\nNats-TTLxNats-TTL\r\nNats-TTL: 5s\r\n\r\n",
+		"NATS/1.0\r\nNats-ScheduleNats-Schedule\r\nNats-Schedule: @every 1s\r\n\r\n",
+	} {
+		t.Run(strconv.Itoa(i), func(t *testing.T) { check(t, []byte(hdr)) })
+	}
+
+	// Random headers built from the pieces that matter for matching.
+	parts := []string{"\r\n", "\r", "\n", "N", "Nats-", "TTL", "Schedule", "Nats-TTL", "Nats-Schedule", "-Target", ":", " ", "5s", "x"}
+	r := rand.New(rand.NewPCG(1, 2))
+	var hdr []byte
+	for range 20_000 {
+		hdr = append(hdr[:0], "NATS/1.0"...)
+		for range r.IntN(16) {
+			hdr = append(hdr, parts[r.IntN(len(parts))]...)
+		}
+		check(t, hdr)
+	}
+}
+
+func TestFileStoreIndexCacheBufCountsTTLAndScheduleHeaders(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Storage: FileStorage, Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	ttl := genHeader(nil, JSMessageTTL, "5s")
+	schedule := genHeader(nil, JSSchedulePattern, "@every 1s")
+	both := genHeader(genHeader(genHeader(nil, JSMsgId, "a"), JSSchedulePattern, "@every 1s"), JSMessageTTL, "5s")
+	msgID := genHeader(nil, JSMsgId, "b")
+	for _, hdr := range [][]byte{nil, ttl, schedule, both, msgID, ttl} {
+		_, _, err = fs.StoreMsg("foo", hdr, []byte("hello"), 0)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.FlushAllPending())
+
+	mb := fs.getFirstBlock()
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	mb.clearCacheAndOffset()
+	require_NoError(t, mb.loadMsgsWithLock())
+	require_Equal(t, mb.ttls, 3)
+	require_Equal(t, mb.schedules, 2)
+
+	// A record whose header length runs past its end is no longer counted.
+	buf, err := os.ReadFile(mb.mfn)
+	require_NoError(t, err)
+	le := binary.LittleEndian
+	second := le.Uint32(buf) &^ hbit
+	slen := uint32(le.Uint16(buf[second+20:]))
+	le.PutUint32(buf[second+msgHdrSize+slen:], math.MaxUint32)
+	require_NoError(t, os.WriteFile(mb.mfn, buf, defaultFilePerms))
+	mb.clearCacheAndOffset()
+	require_NoError(t, mb.loadMsgsWithLock())
+	require_Equal(t, mb.ttls, 2)
+	require_Equal(t, mb.schedules, 2)
 }
 
 func TestFileStoreCorruptionSetsHbitWithoutHeaders(t *testing.T) {
@@ -15075,7 +18011,9 @@ func TestFileStoreSyncBlocksNoErrorOnConcurrentRemovedBlock(t *testing.T) {
 	}
 
 	// 2.blk
+	fs.mu.Lock()
 	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
 	require_NoError(t, err)
 	_, _, err = fs.StoreMsg("foo", nil, nil, 0)
 	require_NoError(t, err)
@@ -15083,7 +18021,9 @@ func TestFileStoreSyncBlocksNoErrorOnConcurrentRemovedBlock(t *testing.T) {
 	require_NoError(t, err)
 
 	// 3.blk
+	fs.mu.Lock()
 	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
 	require_NoError(t, err)
 	_, _, err = fs.StoreMsg("foo", nil, nil, 0)
 	require_NoError(t, err)
@@ -15204,6 +18144,53 @@ func TestFileStoreNoDirectoryNotEmptyError(t *testing.T) {
 	}
 }
 
+func TestFileStoreConsumerStoreUpdateConfigRace(t *testing.T) {
+	for _, cipher := range []StoreCipher{NoCipher, AES} {
+		t.Run(cipher.String(), func(t *testing.T) {
+			fcfg := FileStoreConfig{StoreDir: t.TempDir(), Cipher: cipher}
+			cfg := StreamConfig{Name: "TEST", Storage: FileStorage}
+			fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			done := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 1; ; i++ {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					cfg.MaxMsgs = int64(i)
+					require_NoError(t, fs.UpdateConfig(&cfg))
+				}
+			}()
+			defer func() {
+				close(done)
+				wg.Wait()
+			}()
+
+			for i := range 100 {
+				name := fmt.Sprintf("C%d", i)
+				ccfg := ConsumerConfig{Durable: name, AckPolicy: AckExplicit}
+				o, err := fs.ConsumerStore(name, time.Time{}, &ccfg)
+				require_NoError(t, err)
+				require_NoError(t, o.SetStarting(10))
+				require_NoError(t, o.Stop())
+				o, err = fs.ConsumerStore(name, time.Time{}, &ccfg)
+				require_NoError(t, err)
+				state, err := o.State()
+				require_NoError(t, err)
+				require_Equal(t, state.Delivered.Stream, uint64(10))
+				require_NoError(t, o.Delete())
+			}
+		})
+	}
+}
+
 func TestFileStoreConsumerNoMetaWriteAfterClose(t *testing.T) {
 	for _, op := range []string{"Stop", "Delete"} {
 		t.Run(op, func(t *testing.T) {
@@ -15269,7 +18256,9 @@ func TestFileStoreOnlyLoadSubjectStateOnBlocksWithinInterestRange(t *testing.T) 
 
 	_, _, err = fs.StoreMsg("foo", nil, nil, 0)
 	require_NoError(t, err)
+	fs.mu.Lock()
 	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
 	require_NoError(t, err)
 	_, _, err = fs.StoreMsg("bar", nil, nil, 0)
 	require_NoError(t, err)
@@ -15307,7 +18296,9 @@ func TestFileStoreRemovePerSubjectWithMultipleBlocks(t *testing.T) {
 	// Store two messages in separate blocks.
 	_, _, err = fs.StoreMsg("foo", nil, nil, 0)
 	require_NoError(t, err)
+	fs.mu.Lock()
 	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
 	require_NoError(t, err)
 	_, _, err = fs.StoreMsg("foo", nil, nil, 0)
 	require_NoError(t, err)
@@ -15594,6 +18585,58 @@ func TestFileStoreConvertToEncryptedDoesNotResurrectXoredCache(t *testing.T) {
 	require_NotEqual(t, len(mb.cache.buf), 0)
 }
 
+func TestFileStoreEmptyBlockNotConverted(t *testing.T) {
+	for _, test := range []struct {
+		title     string
+		from, to  StoreCipher
+		removeKey bool
+	}{
+		// A kill during rollover leaves the new block without its key.
+		{title: "MissingKey", from: AES, to: AES, removeKey: true},
+		{title: "PlaintextToEncrypted", from: NoCipher, to: AES},
+		{title: "CipherChange", from: AES, to: ChaCha},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			fcfg := FileStoreConfig{StoreDir: t.TempDir(), Cipher: test.from}
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+			created := time.Now()
+			fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			_, _, err = fs.StoreMsg("foo", nil, []byte("msg"), 0)
+			require_NoError(t, err)
+
+			// Roll over to a new block that's never written to.
+			fs.mu.Lock()
+			mb, err := fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+			require_NoError(t, fs.Stop())
+
+			if test.removeKey {
+				require_NoError(t, os.Remove(mb.kfn))
+			}
+			// The server removes the meta key on a cipher change, so it gets regenerated.
+			if test.from != NoCipher && test.from != test.to {
+				require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, JetStreamMetaFileKey)))
+			}
+			// Without the index every block is recovered from disk.
+			require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+
+			fcfg.Cipher = test.to
+			fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			require_Equal(t, fs.State().Msgs, 1)
+			sm, err := fs.LoadMsg(1, nil)
+			require_NoError(t, err)
+			require_Equal(t, string(sm.msg), "msg")
+		})
+	}
+}
+
 func TestFileStoreRemoveMsgViaLimitsCallbackAliasedSubj(t *testing.T) {
 	fs, err := newFileStore(
 		FileStoreConfig{StoreDir: t.TempDir()},
@@ -15808,6 +18851,29 @@ func TestFileStoreUpdateConfigSyncAlwaysRace(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestFileStoreSyncsNewBlockWithSyncAlways(t *testing.T) {
+	if !canFsyncDirectories || os.Geteuid() == 0 {
+		t.Skip("Requires directory syncs and permission checks")
+	}
+
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fcfg.BlockSize, fcfg.SyncAlways = 128, true
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// A directory that can't be opened makes syncing a new block's entry fail.
+		mdir := filepath.Join(fcfg.StoreDir, msgDir)
+		require_NoError(t, os.Chmod(mdir, 0o300))
+		t.Cleanup(func() { os.Chmod(mdir, defaultDirPerms) })
+		for i := 0; i < 10 && err == nil; i++ {
+			_, _, err = fs.StoreMsg("foo", nil, []byte("ok"), 0)
+		}
+		require_Error(t, err, os.ErrPermission)
+	})
 }
 
 // Must be run with -race.
@@ -16913,5 +19979,85 @@ func TestFileStoreCompactionPreservesRedelivery(t *testing.T) {
 				delivered, dc, err, pending, retry, floor)
 		}
 		return nil
+	})
+}
+
+func TestFileStoreLogBackedFollowsWriteMode(t *testing.T) {
+	setLogBacked := func(fs *fileStore, logBacked bool) {
+		t.Helper()
+		fs.mu.Lock()
+		err := fs.setLogBackedLocked(logBacked)
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage, Replicas: 3}
+
+	t.Run("SyncAlways", func(t *testing.T) {
+		fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir(), SyncAlways: true, SyncOnFlush: true}, cfg)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		requireMode := func(syncAlways bool) {
+			t.Helper()
+			require_Equal(t, fs.syncAlways.Load(), syncAlways)
+			require_Equal(t, fs.syncOnFlush.Load(), !syncAlways)
+		}
+		// Backed by a Raft log, SyncAlways is relaxed.
+		requireMode(false)
+
+		// Local writes aren't in the log, every write is synced.
+		setLogBacked(fs, false)
+		requireMode(true)
+
+		// A config update for a replicated stream doesn't relax it while writes are local.
+		require_NoError(t, fs.UpdateConfig(&cfg))
+		requireMode(true)
+
+		// Back to writes through the log.
+		setLogBacked(fs, true)
+		requireMode(false)
+	})
+
+	t.Run("AsyncFlush", func(t *testing.T) {
+		fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir(), AsyncFlush: true}, cfg)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		requireAsyncFlush := func(asyncFlush bool) {
+			t.Helper()
+			fs.mu.RLock()
+			defer fs.mu.RUnlock()
+			require_Equal(t, fs.fcfg.AsyncFlush, asyncFlush)
+			require_Equal(t, fs.fip, !asyncFlush)
+		}
+		// Backed by a Raft log, writes are flushed asynchronously.
+		requireAsyncFlush(true)
+
+		// Local writes aren't in the log, they're flushed in place.
+		setLogBacked(fs, false)
+		requireAsyncFlush(false)
+
+		// A config update for a replicated stream doesn't flush asynchronously while writes are local.
+		require_NoError(t, fs.UpdateConfig(&cfg))
+		requireAsyncFlush(false)
+
+		// Back to writes through the log.
+		setLogBacked(fs, true)
+		requireAsyncFlush(true)
+
+		// Switching back right away, before the old flush loop exits, still flushes asynchronously.
+		setLogBacked(fs, false)
+		setLogBacked(fs, true)
+		_, _, err = fs.StoreMsg("foo", nil, []byte("msg"), 0)
+		require_NoError(t, err)
+		fs.mu.RLock()
+		lmb := fs.lmb
+		fs.mu.RUnlock()
+		checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+			if pending := lmb.pendingWriteSize(); pending > 0 {
+				return fmt.Errorf("%d bytes not flushed", pending)
+			}
+			return nil
+		})
 	})
 }

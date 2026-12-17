@@ -17,10 +17,12 @@ package server
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,6 +144,67 @@ func TestStoreLoadNextMsgWildcardStartBeforeFirstMatch(t *testing.T) {
 			_, nseq, err = fs.LoadNextMsg("foo.*", true, nseq+1, &smv)
 			require_Error(t, err)
 			require_Equal(t, nseq, uint64(101))
+		},
+	)
+}
+
+func TestStoreLoadNextMsgDeletedSpan(t *testing.T) {
+	testAllStoreAllPermutations(
+		t, false,
+		StreamConfig{Name: "TEST", Subjects: []string{"foo.*", "bar"}},
+		func(t *testing.T, store StreamStore) {
+			for _, subj := range []string{"bar", "foo.a", "bar", "bar", "bar", "bar", "foo.a"} {
+				_, _, err := store.StoreMsg(subj, nil, nil, 0)
+				require_NoError(t, err)
+			}
+			for _, seq := range []uint64{1, 3, 4, 5} {
+				removed, err := store.RemoveMsg(seq)
+				require_NoError(t, err)
+				require_True(t, removed)
+			}
+			require_NoError(t, store.SkipMsgs(8, 1))
+
+			for _, tc := range []struct {
+				filters []string
+				start   uint64
+				wantSeq uint64
+				wantErr error
+			}{
+				{[]string{">"}, 1, 2, nil},
+				{[]string{">"}, 4, 6, nil},
+				{[]string{"bar"}, 4, 6, nil},
+				{[]string{"foo.a"}, 4, 7, nil},
+				{[]string{"foo.*"}, 4, 7, nil},
+				{[]string{">"}, 8, 8, ErrStoreEOF},
+				{[]string{">"}, 9, 8, ErrStoreEOF},
+				{[]string{"foo.*", "bar"}, 4, 6, nil},
+				{[]string{"foo.*", "absent"}, 4, 7, nil},
+				{[]string{"foo.*", "bar"}, 8, 8, ErrStoreEOF},
+			} {
+				t.Run(fmt.Sprintf("%s/from_%d", strings.Join(tc.filters, "+"), tc.start), func(t *testing.T) {
+					var sm *StoreMsg
+					var seq uint64
+					var err error
+					if len(tc.filters) == 1 {
+						filter := tc.filters[0]
+						sm, seq, err = store.LoadNextMsg(filter, subjectHasWildcard(filter), tc.start, nil)
+					} else {
+						sl := gsl.NewSimpleSublist()
+						for _, filter := range tc.filters {
+							require_NoError(t, sl.Insert(filter, struct{}{}))
+						}
+						sm, seq, err = store.LoadNextMsgMulti(sl, tc.start, nil)
+					}
+					require_Equal(t, err, tc.wantErr)
+					require_Equal(t, seq, tc.wantSeq)
+					if tc.wantErr == nil {
+						require_NotNil(t, sm)
+						require_Equal(t, sm.seq, tc.wantSeq)
+					} else {
+						require_Equal(t, sm, nil)
+					}
+				})
+			}
 		},
 	)
 }
@@ -926,6 +989,63 @@ func TestStoreStreamInteriorDeleteAccounting(t *testing.T) {
 	}
 }
 
+func TestStoreStateNoDeletedWithoutMsgs(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		compact  uint64
+		truncate uint64
+		first    uint64
+	}{
+		{"New", 0, 0, 0},
+		{"Truncated", 0, 6, 7},
+		{"CompactedAndTruncated", 24, 24, 25},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}}
+			testAllStoreAllPermutations(t, true, cfg, func(t *testing.T, s StreamStore) {
+				// Both move the sequences up, but nothing was ever stored.
+				if test.compact > 0 {
+					_, err := s.Compact(test.compact)
+					require_NoError(t, err)
+				}
+				if test.truncate > 0 {
+					require_NoError(t, s.Truncate(test.truncate))
+				}
+
+				// Without messages the first sequence comes after the last, so nothing is deleted.
+				before := s.State()
+				require_Equal(t, before.Msgs, 0)
+				require_Equal(t, before.FirstSeq, test.first)
+				require_Equal(t, before.LastSeq, test.truncate)
+				require_Equal(t, before.NumDeleted, 0)
+				require_Len(t, len(before.Deleted), 0)
+
+				var fstate StreamState
+				s.FastState(&fstate)
+				require_Equal(t, fstate.NumDeleted, 0)
+
+				// Only a file store recovers, and only if it was written to.
+				fs, ok := s.(*fileStore)
+				if !ok || test.truncate == 0 {
+					return
+				}
+				// Otherwise it must be the same after a restart.
+				cfg.Storage = FileStorage
+				fcfg := fs.fcfg
+				require_NoError(t, fs.Stop())
+				fs, err := newFileStore(fcfg, cfg)
+				require_NoError(t, err)
+				defer fs.Stop()
+
+				state := fs.State()
+				require_Equal(t, state.FirstSeq, before.FirstSeq)
+				require_Equal(t, state.LastSeq, before.LastSeq)
+				require_Equal(t, state.NumDeleted, 0)
+			})
+		})
+	}
+}
+
 func TestStoreMsgLoadPrevMsgMulti(t *testing.T) {
 	testAllStoreAllPermutations(
 		t, false,
@@ -1169,6 +1289,41 @@ func TestStoreGetSeqFromTimeWithTrailingDeletes(t *testing.T) {
 			require_Equal(t, fs.GetSeqFromTime(ts), 2)
 		},
 	)
+}
+
+func TestStoreSkipMsgsSequenceLimits(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		seq     uint64
+		num     uint64
+		wantErr bool
+	}{
+		{"zero count", 2, 0, true},
+		{"zero count zero sequence", 0, 0, true},
+		{"overflow", 2, math.MaxUint64, true},
+		{"overflow zero sequence", 0, math.MaxUint64, true},
+		{"last sequence exhausted", 2, math.MaxUint64 - 1, true},
+		{"normal skip", 2, 100, false},
+		{"zero sequence", 0, 100, false},
+		{"largest valid skip", 2, math.MaxUint64 - 2, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testAllStoreAllPermutations(t, false, StreamConfig{Name: "T"}, func(t *testing.T, store StreamStore) {
+				require_NoError(t, store.SkipMsgs(1, 1))
+				before := store.State()
+				err := store.SkipMsgs(test.seq, test.num)
+				if test.wantErr {
+					require_Error(t, err, ErrSequenceMismatch)
+					require_True(t, reflect.DeepEqual(store.State(), before))
+				} else {
+					require_NoError(t, err)
+					state := store.State()
+					require_Equal(t, state.LastSeq, before.LastSeq+test.num)
+					require_Equal(t, state.FirstSeq, state.LastSeq+1)
+				}
+			})
+		})
+	}
 }
 
 func TestStoreSkipMsgsCarryForwardLastTime(t *testing.T) {
@@ -1442,6 +1597,86 @@ func TestStoreMultiLastMsgs(t *testing.T) {
 	)
 }
 
+func TestStoreLoadLastSeq(t *testing.T) {
+	test := func(t *testing.T, fs StreamStore) {
+		for _, subj := range []string{"foo.a", "foo.b", "foo.c", "foo.a", "foo.b", "bar", "foo.c", "foo.a", "foo.b"} {
+			_, _, err := fs.StoreMsg(subj, nil, []byte("x"), 0)
+			require_NoError(t, err)
+		}
+		if fs, ok := fs.(*fileStore); ok {
+			require_True(t, fs.numMsgBlocks() > 1)
+		}
+		// LoadLastSeq must agree with LoadLastMsg.
+		check := func(subj string, expected uint64) {
+			t.Helper()
+			var smv StoreMsg
+			sm, merr := fs.LoadLastMsg(subj, &smv)
+			seq, err := fs.LoadLastSeq(subj)
+			if sm == nil {
+				require_Error(t, merr, ErrStoreMsgNotFound)
+				require_Error(t, err, ErrStoreMsgNotFound)
+			} else {
+				require_NoError(t, err)
+				require_Equal(t, seq, sm.seq)
+			}
+			require_Equal(t, seq, expected)
+		}
+		check("foo.a", 8)
+		check("foo.b", 9)
+		check("foo.c", 7)
+		check("bar", 6)
+		check("foo.*", 9)
+		check(_EMPTY_, 9)
+		check(fwcs, 9)
+		check("baz", 0)
+
+		// Removing a subject's last message out of order moves it back to the previous one.
+		_, err := fs.RemoveMsg(8)
+		require_NoError(t, err)
+		check("foo.a", 4)
+
+		// The stream's last sequence stays after its message is removed, but has no message.
+		_, err = fs.RemoveMsg(9)
+		require_NoError(t, err)
+		check("foo.b", 5)
+		check("foo.*", 7)
+		check(_EMPTY_, 0)
+		check(fwcs, 0)
+
+		_, err = fs.RemoveMsg(4)
+		require_NoError(t, err)
+		check("foo.a", 1)
+		_, err = fs.RemoveMsg(1)
+		require_NoError(t, err)
+		check("foo.a", 0)
+
+		_, err = fs.Purge()
+		require_NoError(t, err)
+		check("foo.b", 0)
+		check(fwcs, 0)
+	}
+
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo.*", "bar"}}
+	t.Run("Memory", func(t *testing.T) {
+		cfg.Storage = MemoryStorage
+		ms, err := newMemStore(&cfg)
+		require_NoError(t, err)
+		defer ms.Stop()
+		test(t, ms)
+	})
+	t.Run("File", func(t *testing.T) {
+		cfg.Storage = FileStorage
+		testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+			// Small blocks, so stale last block indexes make the lookup walk back across blocks.
+			fcfg.BlockSize = 128
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer fs.Stop()
+			test(t, fs)
+		})
+	})
+}
+
 func TestStoreNumPendingLastPerSubjectExcludeOvercount(t *testing.T) {
 	testAllStoreAllPermutations(
 		t, false,
@@ -1475,6 +1710,189 @@ func TestStoreNumPendingLastPerSubjectExcludeOvercount(t *testing.T) {
 			require_Equal(t, total, 2)
 		},
 	)
+}
+
+func TestStoreFilteredStateFirstAndLast(t *testing.T) {
+	put := func(t *testing.T, fs StreamStore, subjs ...string) {
+		for _, subj := range subjs {
+			_, _, err := fs.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+		}
+	}
+	// Only the file store has blocks.
+	newBlock := func(t *testing.T, fs StreamStore) {
+		if fs, ok := fs.(*fileStore); ok {
+			fs.mu.Lock()
+			defer fs.mu.Unlock()
+			_, err := fs.newMsgBlockForWrite()
+			require_NoError(t, err)
+		}
+	}
+	for _, test := range []struct {
+		title             string
+		setup             func(t *testing.T, fs StreamStore)
+		sseq              uint64
+		filter            string
+		msgs, first, last uint64
+	}{
+		{
+			// Starting at "bar", the only "foo" left is the last message.
+			title: "FirstIsLastMatch",
+			setup: func(t *testing.T, fs StreamStore) {
+				put(t, fs, "foo", "bar", "foo")
+			},
+			sseq: 2, filter: "foo", msgs: 1, first: 3, last: 3,
+		},
+		{
+			// With many skipped sequences the memory store goes over its messages instead of the sequence range.
+			title: "FirstIsLastMatchSparse",
+			setup: func(t *testing.T, fs StreamStore) {
+				put(t, fs, "foo", "bar")
+				require_NoError(t, fs.SkipMsgs(3, 1000))
+				put(t, fs, "foo")
+			},
+			sseq: 2, filter: "foo", msgs: 1, first: 1003, last: 1003,
+		},
+		{
+			title: "FirstIsLowestMatch",
+			setup: func(t *testing.T, fs StreamStore) {
+				put(t, fs, "foo")
+				require_NoError(t, fs.SkipMsgs(2, 1000))
+				put(t, fs, "foo")
+				require_NoError(t, fs.SkipMsgs(1003, 10))
+				put(t, fs, "foo", "foo")
+			},
+			sseq: 1002, filter: "foo", msgs: 3, first: 1002, last: 1014,
+		},
+		{
+			// When matching all messages the last is the stream's, even if that message is removed.
+			title: "FullWildcardLast",
+			setup: func(t *testing.T, fs StreamStore) {
+				put(t, fs, "foo", "foo", "foo", "foo", "foo")
+				for seq := uint64(4); seq <= 5; seq++ {
+					_, err := fs.RemoveMsg(seq)
+					require_NoError(t, err)
+				}
+			},
+			sseq: 2, filter: ">", msgs: 2, first: 2, last: 5,
+		},
+		{
+			// The file store keeps the emptied second block for its tombstone, the first isn't taken from it.
+			title: "FullWildcardFirstAfterEmptyBlock",
+			setup: func(t *testing.T, fs StreamStore) {
+				remove := func(seq uint64) {
+					_, err := fs.RemoveMsg(seq)
+					require_NoError(t, err)
+				}
+				put(t, fs, "foo", "foo")
+				newBlock(t, fs)
+				put(t, fs, "foo")
+				remove(1)
+				newBlock(t, fs)
+				put(t, fs, "foo", "foo")
+				remove(3)
+				remove(4)
+			},
+			sseq: 3, filter: ">", msgs: 1, first: 5, last: 5,
+		},
+		{
+			// Without messages at or after the start, the sequences are the stream's.
+			title: "StartPastLast",
+			setup: func(t *testing.T, fs StreamStore) {
+				put(t, fs, "foo", "foo", "foo")
+			},
+			sseq: 10, filter: "foo", msgs: 0, first: 1, last: 3,
+		},
+		{
+			title: "StartPastLastAfterPurge",
+			setup: func(t *testing.T, fs StreamStore) {
+				put(t, fs, "foo", "foo", "foo")
+				_, err := fs.Purge()
+				require_NoError(t, err)
+			},
+			sseq: 1, filter: "foo", msgs: 0, first: 4, last: 3,
+		},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			testAllStoreAllPermutations(
+				t, false,
+				StreamConfig{Name: "zzz", Subjects: []string{"*"}},
+				func(t *testing.T, fs StreamStore) {
+					test.setup(t, fs)
+					// Repeated, since the memory store's map of messages has no fixed iteration order.
+					for range 30 {
+						ss, err := fs.FilteredState(test.sseq, test.filter)
+						require_NoError(t, err)
+						require_Equal(t, ss.Msgs, test.msgs)
+						require_Equal(t, ss.First, test.first)
+						require_Equal(t, ss.Last, test.last)
+					}
+				},
+			)
+		})
+	}
+}
+
+func Benchmark_StoreLoadNextMsgLargeHistory(b *testing.B) {
+	const (
+		history = 500_000_000
+		live    = 1_000_000
+	)
+	run := func(b *testing.B, store StreamStore, start uint64, gap int) {
+		// Keep sequence 1 live so the skipped history is an interior gap.
+		_, _, err := store.StoreMsg("foo", nil, nil, 0)
+		require_NoError(b, err)
+		require_NoError(b, store.SkipMsgs(0, history))
+
+		var last uint64
+		for i := range live {
+			if gap > 0 && i%gap == 0 {
+				require_NoError(b, store.SkipMsgs(0, uint64(min(gap, live-i))))
+			}
+			last, _, err = store.StoreMsg("foo", nil, nil, 0)
+			require_NoError(b, err)
+		}
+
+		var sm StoreMsg
+		b.ReportAllocs()
+		for b.Loop() {
+			next := start
+			for range live {
+				_, seq, err := store.LoadNextMsg("foo", false, next, &sm)
+				if err != nil {
+					b.Fatal(err)
+				}
+				next = seq + 1
+			}
+			require_Equal(b, next, last+1)
+		}
+	}
+
+	runCase := func(name string, start uint64, gap int) {
+		b.Run(name, func(b *testing.B) {
+			cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo"}}
+			b.Run("Memory", func(b *testing.B) {
+				cfg := cfg
+				cfg.Storage = MemoryStorage
+				ms, err := newMemStore(&cfg)
+				require_NoError(b, err)
+				defer ms.Stop()
+				run(b, ms, start, gap)
+			})
+			b.Run("File", func(b *testing.B) {
+				cfg := cfg
+				cfg.Storage = FileStorage
+				fs, err := newFileStore(FileStoreConfig{StoreDir: b.TempDir()}, cfg)
+				require_NoError(b, err)
+				defer fs.Stop()
+				run(b, fs, start, gap)
+			})
+		})
+	}
+	for _, gap := range []int{0, 1, 2, 3, 4, 256, 512, 1024} {
+		runCase(fmt.Sprintf("Gap=%d", gap), history+2, gap)
+	}
+	runCase("InitialGap", 2, 0)
 }
 
 // Resolving last sequences for many subjects whose last messages are spread
@@ -1600,6 +2018,47 @@ func TestStoreSourcesOnlyTracksConfiguredSources(t *testing.T) {
 			require_Len(t, len(state), 1)
 			require_Equal(t, state["ORIGIN1 > >"].Seq, 2)
 			require_Equal(t, state["ORIGIN1 > >"].Ident, "IDENT3")
+		},
+	)
+}
+
+func TestStoreConsumerAckAllWithRedeliveredDeliverySequence(t *testing.T) {
+	testAllStoreAllPermutations(
+		t, false,
+		StreamConfig{Name: "zzz", Subjects: []string{"foo"}},
+		func(t *testing.T, fs StreamStore) {
+			o, err := fs.ConsumerStore("o", time.Time{}, &ConsumerConfig{AckPolicy: AckAll})
+			require_NoError(t, err)
+			defer o.Stop()
+
+			// Deliver 1-3, then redeliver 1 at delivery sequence 4.
+			ts := time.Now().UnixNano()
+			for seq := uint64(1); seq <= 3; seq++ {
+				require_NoError(t, o.UpdateDelivered(seq, seq, 1, ts))
+			}
+			require_NoError(t, o.UpdateDelivered(4, 1, 2, ts))
+
+			// An older leader acks with the redelivered delivery sequence.
+			// The floor must use the original, staying below the other pending messages.
+			require_NoError(t, o.UpdateAcks(4, 1, false))
+			state, err := o.State()
+			require_NoError(t, err)
+			require_Equal(t, state.AckFloor, SequencePair{Consumer: 1, Stream: 1})
+			require_Len(t, len(state.Pending), 2)
+
+			// An older server could have stored a delivery floor above pending messages.
+			require_NoError(t, o.Update(&ConsumerState{
+				Delivered: SequencePair{Consumer: 4, Stream: 3},
+				AckFloor:  SequencePair{Consumer: 4, Stream: 1},
+				Pending:   map[uint64]*Pending{2: {2, ts}, 3: {3, ts}},
+			}))
+
+			// Acking the last one must still ack all, and move the floor up to the last delivered.
+			require_NoError(t, o.UpdateAcks(3, 3, false))
+			state, err = o.State()
+			require_NoError(t, err)
+			require_Equal(t, state.AckFloor, SequencePair{Consumer: 4, Stream: 3})
+			require_Len(t, len(state.Pending), 0)
 		},
 	)
 }

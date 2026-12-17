@@ -34,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unique"
 
 	"github.com/klauspost/compress/s2"
 	"github.com/nats-io/jwt/v2"
@@ -86,7 +87,8 @@ type leaf struct {
 	// Used to suppress sub and unsub interest. Same as routes but our audience
 	// here is tied to this leaf node. This will hold all subscriptions except this
 	// leaf nodes. This represents all the interest we want to send to the other side.
-	smap map[string]int32
+	// Keys are interned, so lookups for each leafnode compare a handle, not the string.
+	smap map[unique.Handle[string]]int64
 	// This map will contain all the subscriptions that have been added to the smap
 	// during initLeafNodeSmapAndSendSubs. It is short lived and is there to avoid
 	// race between processing of a sub where sub is added to account sublist but
@@ -177,7 +179,9 @@ func (s *Server) solicitLeafNodeRemotes(remotes []*RemoteLeafOpts) {
 				s.Errorf("LeafNode Remote Credentials file %q malformed", creds)
 			} else if _, err := nkeys.FromSeed(items[1][1]); err != nil {
 				s.Errorf("LeafNode Remote Credentials file %q has malformed seed", creds)
-			} else if uc, err := jwt.DecodeUserClaims(string(items[0][1])); err != nil {
+			} else if ut, err := jwt.ParseUnverified(string(items[0][1])); err != nil || ut.Type() != jwt.UserClaim {
+				s.Errorf("LeafNode Remote Credentials file %q has malformed user jwt", creds)
+			} else if uc, ok := ut.UnverifiedClaims().(*jwt.UserClaims); !ok {
 				s.Errorf("LeafNode Remote Credentials file %q has malformed user jwt", creds)
 			} else if isSysAccRemote {
 				if !uc.Permissions.Pub.Empty() || !uc.Permissions.Sub.Empty() || uc.Permissions.Resp != nil {
@@ -220,6 +224,15 @@ func validateLeafNode(o *Options) error {
 				return fmt.Errorf("invalid deny_imports for remote %s: %w", r.safeName(), err)
 			}
 			if err := checkPermSubjectArray(r.DenyExports, false); err != nil {
+				return fmt.Errorf("invalid deny_exports for remote %s: %w", r.safeName(), err)
+			}
+			// The remote account is only known once the connection is established, but the
+			// local account is known, so everything else can be checked now.
+			pctx := subjectPlaceholderContext{account: r.LocalAccount, leafRemotePending: true}
+			if _, err := expandPermissionSubjectsPlaceholders(r.DenyImports, pctx); err != nil {
+				return fmt.Errorf("invalid deny_imports for remote %s: %w", r.safeName(), err)
+			}
+			if _, err := expandPermissionSubjectsPlaceholders(r.DenyExports, pctx); err != nil {
 				return fmt.Errorf("invalid deny_exports for remote %s: %w", r.safeName(), err)
 			}
 			rn := r.name()
@@ -271,14 +284,14 @@ func validateLeafNode(o *Options) error {
 			return fmt.Errorf("operator mode does not allow specifying users in leafnode config")
 		}
 		for _, r := range o.LeafNode.Remotes {
-			if !nkeys.IsValidPublicAccountKey(r.LocalAccount) {
+			if !nkeys.IsValidAccountID(r.LocalAccount) {
 				return fmt.Errorf(
 					"operator mode requires account nkeys in remotes. " +
 						"Please add an `account` key to each remote in your `leafnodes` section, to assign it to an account. " +
-						"Each account value should be a 56 character public key, starting with the letter 'A'")
+						"Each account value should be a valid account NKey ID starting with the letter 'A'")
 			}
 		}
-		if o.LeafNode.Port != 0 && o.LeafNode.Account != "" && !nkeys.IsValidPublicAccountKey(o.LeafNode.Account) {
+		if o.LeafNode.Port != 0 && o.LeafNode.Account != "" && !nkeys.IsValidAccountID(o.LeafNode.Account) {
 			return fmt.Errorf("operator mode and non account nkeys are incompatible")
 		}
 	}
@@ -496,6 +509,30 @@ func newLeafNodeCfg(remote *RemoteLeafOpts) *leafNodeCfg {
 	return cfg
 }
 
+// Returns the deny_exports and deny_imports of the remote configuration of this solicited connection
+// with the account scoped mapping functions (e.g. {{account-hash()}}) resolved into literal subjects.
+// The remote configuration is never modified. Until the remote account is learned from the hub's INFO,
+// {{account-hash-leaf-remote()}} is left untouched: the permissions are applied again at that point.
+// Lock is held on entry.
+func (c *client) leafRemoteDenyPermissions() *Permissions {
+	perms := c.leaf.remote.perms
+	if !permissionsHavePlaceholders(perms) {
+		return perms
+	}
+	pctx := subjectPlaceholderContext{
+		leafRemote:        c.leaf.remoteAccName,
+		leafRemotePending: c.leaf.remoteAccName == _EMPTY_,
+	}
+	if c.acc != nil {
+		pctx.account = c.acc.Name
+	}
+	perms, err := expandPermissionsPlaceholders(perms, pctx)
+	if err != nil {
+		c.Errorf("Error resolving leafnode deny permissions: %v", err)
+	}
+	return perms
+}
+
 // Notifies the quit channel without blocking.
 // No lock is needed to invoke this function.
 func (cfg *leafNodeCfg) notifyQuitChannel() {
@@ -580,14 +617,6 @@ func (cfg *leafNodeCfg) setConnectDelay(delay time.Duration) {
 	cfg.connDelay = delay
 	cfg.Unlock()
 }
-
-// leafNodeDialer establishes the TCP connection to a remote leafnode server.
-// It has the same signature as natsDialTimeout(), which is what is used in
-// production. Tests can substitute their own implementation via
-// LeafNodeOpts.dialer in order to observe the resolved dial timeout, or to
-// simulate a slow/unreachable remote, without needing to manipulate the
-// network stack.
-type leafNodeDialer func(network, address string, timeout time.Duration) (net.Conn, error)
 
 // Ensure that non-exported options (used in tests) have
 // been properly set.
@@ -1218,7 +1247,11 @@ func (c *client) sendLeafConnect(clusterName string, headers bool) error {
 		// Wipe our key on exit.
 		defer kp.Wipe()
 
-		sigraw, _ := kp.Sign(c.nonce)
+		sigraw, err := signAuthNonce(kp, c.nonce, nkeys.ContextLeafAuthNonceV1)
+		if err != nil {
+			c.Errorf("Error signing leafnode nonce: %v", err)
+			return err
+		}
 		sig := base64.RawURLEncoding.EncodeToString(sigraw)
 		cinfo.JWT = bytesToString(tmp)
 		cinfo.Sig = sig
@@ -1230,7 +1263,11 @@ func (c *client) sendLeafConnect(clusterName string, headers bool) error {
 		}
 		// Wipe our key on exit.
 		defer kp.Wipe()
-		sigraw, _ := kp.Sign(c.nonce)
+		sigraw, err := signAuthNonce(kp, c.nonce, nkeys.ContextLeafAuthNonceV1)
+		if err != nil {
+			c.Errorf("Error signing leafnode nonce: %v", err)
+			return err
+		}
 		sig := base64.RawURLEncoding.EncodeToString(sigraw)
 		pkey, _ := kp.PublicKey()
 		cinfo.Nkey = pkey
@@ -1381,7 +1418,7 @@ func (s *Server) createLeafNode(conn net.Conn, rURL *url.URL, remote *leafNodeCf
 			s.Errorf("Unable to lookup account %s for solicited leafnode connection: %v", lacc, err)
 			return nil
 		}
-		remoteSuffix = fmt.Sprintf(" for account: %s", acc.traceLabel())
+		remoteSuffix = fmt.Sprintf(" for account: %s (%s)", acc.traceLabel(), rURL.Host)
 	}
 
 	c.mu.Lock()
@@ -1397,14 +1434,16 @@ func (s *Server) createLeafNode(conn net.Conn, rURL *url.URL, remote *leafNodeCf
 		solicited = true
 		remote.Lock()
 		c.leaf.remote = remote
-		c.setPermissions(remote.perms)
+		// Bind the account before applying the deny lists so that account scoped
+		// mapping functions (e.g. {{account-hash()}}) in them can be resolved.
+		c.acc = acc
+		c.setPermissions(c.leafRemoteDenyPermissions())
 		if !c.leaf.remote.Hub {
 			c.leaf.isSpoke = true
 		}
 		tlsFirst = remote.TLSHandshakeFirst
 		infoTimeout = remote.FirstInfoTimeout
 		remote.Unlock()
-		c.acc = acc
 	} else {
 		c.flags.set(expectConnect)
 		if ws != nil {
@@ -1748,8 +1787,8 @@ func (c *client) processLeafnodeInfo(info *Info) {
 		// **  Not if "no advertise" is enabled.
 		// *** Not if leafnode's "no advertise" is enabled.
 		//
-		// Reject a cluster that contains spaces.
-		if info.Cluster != _EMPTY_ && strings.Contains(info.Cluster, " ") {
+		// Reject a cluster that contains protocol whitespace.
+		if strings.ContainsAny(info.Cluster, " \t\r\n") {
 			c.mu.Unlock()
 			c.sendErrAndErr(ErrClusterNameHasSpaces.Error())
 			c.closeConnection(ProtocolViolation)
@@ -1800,25 +1839,35 @@ func (c *client) processLeafnodeInfo(info *Info) {
 		c.updateLeafNodeURLs(info)
 	}
 
+	if !firstINFO && didSolicit {
+		// Remember the remote account name before applying permissions so that
+		// account scoped mapping functions referring to it can be resolved.
+		c.leaf.remoteAccName = info.RemoteAccount
+	}
+
 	// Only solicited leafnode connections trust permission updates from INFO.
-	if didSolicit && (info.Import != nil || info.Export != nil) {
+	// Also re-apply the local deny lists once the remote account is known if they refer to it.
+	if didSolicit && (info.Import != nil || info.Export != nil ||
+		(info.RemoteAccount != _EMPTY_ && c.leaf.remote != nil && permissionsHavePlaceholders(c.leaf.remote.perms))) {
 		perms := &Permissions{
 			Publish:   info.Export,
 			Subscribe: info.Import,
 		}
 		// Check if we have local deny clauses that we need to merge.
-		if remote := c.leaf.remote; remote != nil {
-			if len(remote.DenyExports) > 0 {
-				if perms.Publish == nil {
-					perms.Publish = &SubjectPermission{}
+		if c.leaf.remote != nil {
+			if deny := c.leafRemoteDenyPermissions(); deny != nil {
+				if deny.Publish != nil {
+					if perms.Publish == nil {
+						perms.Publish = &SubjectPermission{}
+					}
+					perms.Publish.Deny = append(perms.Publish.Deny, deny.Publish.Deny...)
 				}
-				perms.Publish.Deny = append(perms.Publish.Deny, remote.DenyExports...)
-			}
-			if len(remote.DenyImports) > 0 {
-				if perms.Subscribe == nil {
-					perms.Subscribe = &SubjectPermission{}
+				if deny.Subscribe != nil {
+					if perms.Subscribe == nil {
+						perms.Subscribe = &SubjectPermission{}
+					}
+					perms.Subscribe.Deny = append(perms.Subscribe.Deny, deny.Subscribe.Deny...)
 				}
-				perms.Subscribe.Deny = append(perms.Subscribe.Deny, remote.DenyImports...)
 			}
 		}
 		c.setPermissions(perms)
@@ -1832,12 +1881,11 @@ func (c *client) processLeafnodeInfo(info *Info) {
 		// Clear deadline that was set in createLeafNode while waiting for the INFO.
 		c.nc.SetDeadline(time.Time{})
 		resumeConnect = true
-	} else if !firstINFO && didSolicit {
-		c.leaf.remoteAccName = info.RemoteAccount
 	}
 
-	// Check if we have the remote account information and if so make sure it's stored.
-	if info.RemoteAccount != _EMPTY_ {
+	// If we solicited the connection, save the remote account from INFO.
+	// We use it to set the account in the client info header on requests.
+	if didSolicit && info.RemoteAccount != _EMPTY_ {
 		if c.acc == nil {
 			c.mu.Unlock()
 			c.sendErr("Authorization Violation")
@@ -1919,6 +1967,12 @@ func (s *Server) negotiateLeafCompression(c *client, didSolicit bool, infoCompre
 		// 0) before proceeding.
 		for c.out.pb > 0 && !c.isClosed() {
 			c.flushOutbound()
+		}
+		// A write error closed the connection, clean up and reconnect.
+		if c.isClosed() {
+			c.mu.Unlock()
+			c.closeConnection(WriteError)
+			return true, nil
 		}
 	}
 	// This is to notify the readLoop that it should switch to a
@@ -2167,7 +2221,10 @@ func (s *Server) addLeafNodeConnection(c *client, srvName, clusterName string, c
 				meta.setObserver(false, extNotExtended)
 				c.Debugf("Turning JetStream metadata controller Observer Mode off")
 				// Take note that the domain was not extended to avoid this state from startup.
-				writePeerState(c.srv.diskIOSemaphore(), js.config.StoreDir, meta.currentPeerState())
+				// Write under the node's lock, so it can't race the node's own writes.
+				meta.Lock()
+				meta.writePeerState(meta.currentPeerStateLocked())
+				meta.Unlock()
 				// Meta controller can't be leader yet.
 				// Yet it is possible that due to observer mode every server already stopped campaigning.
 				// Therefore this server needs to be kicked into campaigning gear explicitly.
@@ -2321,8 +2378,8 @@ func (c *client) processLeafNodeConnect(s *Server, arg []byte, lang string) erro
 		return err
 	}
 
-	// Reject a cluster that contains spaces.
-	if proto.Cluster != _EMPTY_ && strings.Contains(proto.Cluster, " ") {
+	// Reject a cluster that contains protocol whitespace.
+	if strings.ContainsAny(proto.Cluster, " \t\r\n") {
 		c.sendErrAndErr(ErrClusterNameHasSpaces.Error())
 		c.closeConnection(ProtocolViolation)
 		return ErrClusterNameHasSpaces
@@ -2422,7 +2479,19 @@ func (c *client) processLeafNodeConnect(s *Server, arg []byte, lang string) erro
 	c.setFirstPingTimer()
 
 	// If we received pub deny permissions from the other end, merge with existing ones.
-	c.mergeDenyPermissions(pub, proto.DenyPub)
+	// These are the remote's deny_imports: resolve account scoped mapping functions from its perspective.
+	denyPub := proto.DenyPub
+	if len(denyPub) > 0 && c.acc != nil {
+		var err error
+		denyPub, err = expandPermissionSubjectsPlaceholders(proto.DenyPub, subjectPlaceholderContext{
+			account:    proto.RemoteAccount,
+			leafRemote: c.acc.Name,
+		})
+		if err != nil {
+			c.Errorf("Error resolving leafnode deny permissions: %v", err)
+		}
+	}
+	c.mergeDenyPermissions(pub, denyPub)
 
 	acc := c.acc
 	c.mu.Unlock()
@@ -2442,6 +2511,28 @@ func (c *client) processLeafNodeConnect(s *Server, arg []byte, lang string) erro
 	// Add in the leafnode here since we passed through auth at this point.
 	if !s.addLeafNodeConnection(c, proto.Name, proto.Cluster, true) {
 		c.closeConnection(ServerShutdown)
+		return nil
+	}
+
+	// It is possible that the connection was closed concurrently with the
+	// addLeafNodeConnection() call above (for instance, the leaf auth timer
+	// firing while this was being processed). In that case, closeConnection()
+	// ran before the connection was added to s.leafs, so it found nothing to
+	// remove there. It may also have run in the window inside
+	// registerWithAccount() (called earlier during authentication) after
+	// c.acc was set but before acc.addClient() registered the client, in
+	// which case the account-level cleanup there found nothing to remove
+	// either, and the leaf was still inserted into the account afterwards.
+	// Check again here and clean up if needed, mirroring what
+	// leafNodeFinishConnectProcess() does for the soliciting side.
+	c.mu.Lock()
+	closed := c.isClosed()
+	c.mu.Unlock()
+	if closed {
+		s.removeLeafNodeConnection(c)
+		if prev := acc.removeClient(c); prev == 1 {
+			s.decActiveAccounts()
+		}
 		return nil
 	}
 
@@ -2530,7 +2621,8 @@ func (s *Server) sendPermsAndAccountInfo(c *client) {
 	// s.SystemAccount() uses an atomic operation and does not get the server lock, so this is safe.
 	info.IsSystemAccount = c.acc == s.SystemAccount()
 	info.ConnectInfo = true
-	c.enqueueProto(generateInfoJSON(info))
+	// Flush now, so it isn't delayed by sending all subs.
+	c.enqueueProtoAndFlush(generateInfoJSON(info), true)
 	c.mu.Unlock()
 }
 
@@ -2562,10 +2654,19 @@ func (s *Server) initLeafNodeSmapAndSendSubs(c *client) {
 	}
 
 	// If we are solicited we only send interest for local clients.
+	// Leafnode interest is skipped if isolated, as it would be filtered out below.
+	isIsolated := c.isIsolatedLeafNode()
 	if c.isSpokeLeafNode() {
-		acc.sl.localSubs(&subs, true)
+		acc.sl.localSubs(&subs, !isIsolated)
 	} else {
-		acc.sl.All(&subs)
+		// Don't advertise interest from leafnodes to this isolated leafnode connection.
+		if isIsolated {
+			acc.sl.Filter(&subs, func(sub *subscription) bool {
+				return !sub.leaf && sub.client.kind != LEAF
+			})
+		} else {
+			acc.sl.All(&subs)
+		}
 	}
 
 	// Check if we have an existing service import reply.
@@ -2631,26 +2732,26 @@ func (s *Server) initLeafNodeSmapAndSendSubs(c *client) {
 
 	// Now walk the results and add them to our smap
 	rc := c.leaf.remoteCluster
-	c.leaf.smap = make(map[string]int32)
+	c.leaf.smap = make(map[unique.Handle[string]]int64)
 	for _, sub := range subs {
+		// Don't advertise interest from leafnodes to this isolated leafnode connection.
+		if isIsolated && (sub.client.kind == LEAF || sub.leaf) {
+			continue
+		}
 		// Check perms regardless of role.
 		if c.perms != nil && !c.canSubscribe(string(sub.subject)) {
 			c.Debugf("Not permitted to subscribe to %q on behalf of %s%s", sub.subject, accName, accNTag)
-			continue
-		}
-		// Don't advertise interest from leafnodes to other isolated leafnodes.
-		if (sub.client.kind == LEAF || sub.leaf) && c.isIsolatedLeafNode() {
 			continue
 		}
 		// We ignore ourselves here.
 		// Also don't add the subscription if it has a origin cluster and the
 		// cluster name matches the one of the client we are sending to.
 		if c != sub.client && (sub.origin == nil || (bytesToString(sub.origin) != rc)) {
-			count := int32(1)
+			count := int64(1)
 			if len(sub.queue) > 0 && sub.qw > 0 {
-				count = sub.qw
+				count = int64(sub.qw)
 			}
-			c.leaf.smap[keyFromSub(sub)] += count
+			c.leaf.smap[unique.Make(keyFromSub(sub))] += count
 			if c.leaf.tsub == nil {
 				c.leaf.tsub = make(map[*subscription]struct{})
 			}
@@ -2659,29 +2760,29 @@ func (s *Server) initLeafNodeSmapAndSendSubs(c *client) {
 	}
 	// FIXME(dlc) - We need to update appropriately on an account claims update.
 	for _, isubj := range ims {
-		c.leaf.smap[isubj]++
+		c.leaf.smap[unique.Make(isubj)]++
 	}
 	// If we have gateways enabled we need to make sure the other side sends us responses
 	// that have been augmented from the original subscription.
 	// TODO(dlc) - Should we lock this down more?
 	if applyGlobalRouting {
-		c.leaf.smap[gwReplyPrefix+">"]++
+		c.leaf.smap[unique.Make(gwReplyPrefix+">")]++
 	}
 	// Detect loops by subscribing to a specific subject and checking
 	// if this sub is coming back to us.
-	c.leaf.smap[lds]++
+	c.leaf.smap[unique.Make(lds)]++
 
 	// Check if we need to add an existing siReply to our map.
 	// This will be a prefix so add on the wildcard.
 	if siReply != nil {
 		wcsub := append(siReply, '>')
-		c.leaf.smap[string(wcsub)]++
+		c.leaf.smap[unique.Make(string(wcsub))]++
 	}
 	// Queue all protocols. There is no max pending limit for LN connection,
 	// so we don't need chunking. The writes will happen from the writeLoop.
 	var b bytes.Buffer
 	for key, n := range c.leaf.smap {
-		c.writeLeafSub(&b, key, n)
+		c.writeLeafSub(&b, key.Value(), n)
 	}
 	if b.Len() > 0 {
 		c.enqueueProto(b.Bytes())
@@ -2700,21 +2801,24 @@ func (s *Server) initLeafNodeSmapAndSendSubs(c *client) {
 }
 
 // updateInterestForAccountOnGateway called from gateway code when processing RS+ and RS-.
-func (s *Server) updateInterestForAccountOnGateway(accName string, sub *subscription, delta int32) {
+// If `pc` is set, the updated leafnodes are added to its pending flushes.
+func (s *Server) updateInterestForAccountOnGateway(accName string, sub *subscription, delta int32, pc *client) {
 	// Since we're in the gateway's readLoop, and we would otherwise block, don't allow fetching.
 	acc, err := s.lookupOrFetchAccount(accName, false)
 	if acc == nil || err != nil {
 		s.Debugf("No or bad account for %q, failed to update interest from gateway", accName)
 		return
 	}
-	acc.updateLeafNodes(sub, delta)
+	acc.updateLeafNodesEx(sub, delta, false, pc)
 }
 
 // updateLeafNodesEx will make sure to update the account smap for the subscription.
 // Will also forward to all leaf nodes as needed.
 // If `hubOnly` is true, then will update only leaf nodes that connect to this server
 // (that is, for which this server acts as a hub to them).
-func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bool) {
+// If `pc` is set, the updated leafnodes are added to its pending flushes instead
+// of being signaled for each update, its readLoop or the caller flushes them.
+func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bool, pc *client) {
 	if acc == nil || sub == nil {
 		return
 	}
@@ -2754,8 +2858,9 @@ func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bo
 	acc.lmu.RLock()
 	defer acc.lmu.RUnlock()
 
-	// Do this once.
+	// Do these once, not for every leafnode.
 	subject := string(sub.subject)
+	key := unique.Make(keyFromSub(sub))
 
 	// Walk the connected leafnodes from a random starting point to avoid
 	// concurrent callers all contending over leafs in the same order.
@@ -2769,58 +2874,60 @@ func (acc *Account) updateLeafNodesEx(sub *subscription, delta int32, hubOnly bo
 		if ln == sub.client {
 			continue
 		}
-		ln.mu.RLock()
-		// Don't advertise interest from leafnodes to other isolated leafnodes.
+		ln.mu.Lock()
+		// Don't advertise interest from leafnodes to this isolated leafnode connection.
 		if (sub.client.kind == LEAF || sub.leaf) && ln.isIsolatedLeafNode() {
-			ln.mu.RUnlock()
+			ln.mu.Unlock()
 			continue
 		}
 		// If `hubOnly` is true, it means that we want to update only leafnodes
 		// that connect to this server (so isHubLeafNode() would return `true`).
 		if hubOnly && !ln.isHubLeafNode() {
-			ln.mu.RUnlock()
+			ln.mu.Unlock()
 			continue
 		}
 		// Check to make sure this sub does not have an origin cluster that matches the leafnode.
 		// If skipped, make sure that we still let go the "$LDS." subscription that allows
 		// the detection of loops as long as different cluster.
 		clusterDifferent := cluster != ln.remoteCluster()
+		// Check permissions once under the write lock, canSubscribe may initialize mperms.
 		update := (isLDS && clusterDifferent) ||
-			((cluster == _EMPTY_ || clusterDifferent) && (delta <= 0 || ln.canSubscribeInternal(subject)))
-		ln.mu.RUnlock()
-		if update {
-			ln.mu.Lock()
-			// The leaf role, isolation mode, and remote cluster are stable
-			// for the connection. Recheck canSubscribe here since permissions
-			// can change, and to initializes mperms for wildcard subscriptions
-			// that collide with deny rules.
-			if isLDS || delta <= 0 || ln.canSubscribe(subject) {
-				ln.updateSmap(sub, delta, isLDS)
+			((cluster == _EMPTY_ || clusterDifferent) && (delta <= 0 || ln.canSubscribe(subject)))
+		if update && ln.updateSmap(sub, key, delta, isLDS) {
+			if pc != nil {
+				pc.addToPCD(ln)
+				// The writeLoop doesn't wait for the flush with a full buffer pending.
+				if ln.out.pb >= maxBufSize {
+					ln.flushSignal()
+				}
+			} else {
+				ln.flushSignal()
 			}
-			ln.mu.Unlock()
 		}
+		ln.mu.Unlock()
 	}
 }
 
 // updateLeafNodes will make sure to update the account smap for the subscription.
 // Will also forward to all leaf nodes as needed.
 func (acc *Account) updateLeafNodes(sub *subscription, delta int32) {
-	acc.updateLeafNodesEx(sub, delta, false)
+	acc.updateLeafNodesEx(sub, delta, false, nil)
 }
 
 // This will make an update to our internal smap and determine if we should send out
-// an interest update to the remote side.
+// an interest update to the remote side. The key is keyFromSub(sub), interned.
+// Returns true if an update was queued, the caller then signals the flush.
 // Lock should be held.
-func (c *client) updateSmap(sub *subscription, delta int32, isLDS bool) {
+func (c *client) updateSmap(sub *subscription, key unique.Handle[string], delta int32, isLDS bool) bool {
 	if c.leaf.smap == nil {
-		return
+		return false
 	}
 
 	// If we are solicited make sure this is a local client or a non-solicited leaf node
 	skind := sub.client.kind
 	updateClient := skind == CLIENT || skind == SYSTEM || skind == JETSTREAM || skind == ACCOUNT
 	if !isLDS && c.isSpokeLeafNode() && !(updateClient || (skind == LEAF && !sub.client.isSpokeLeafNode())) {
-		return
+		return false
 	}
 
 	// For additions, check if that sub has just been processed during initLeafNodeSmapAndSendSubs
@@ -2832,27 +2939,25 @@ func (c *client) updateSmap(sub *subscription, delta int32, isLDS bool) {
 				c.leaf.tsubt.Stop()
 				c.leaf.tsubt = nil
 			}
-			return
+			return false
 		}
 	}
 
-	key := keyFromSub(sub)
 	n, ok := c.leaf.smap[key]
 	if delta < 0 && !ok {
-		return
+		return false
 	}
 
 	// We will update if its a queue, if count is zero (or negative), or we were 0 and are N > 0.
-	update := sub.queue != nil || (n <= 0 && n+delta > 0) || (n > 0 && n+delta <= 0)
-	n += delta
+	d := int64(delta)
+	update := sub.queue != nil || (n <= 0 && n+d > 0) || (n > 0 && n+d <= 0)
+	n += d
 	if n > 0 {
 		c.leaf.smap[key] = n
 	} else {
 		delete(c.leaf.smap, key)
 	}
-	if update {
-		c.sendLeafNodeSubUpdate(key, n)
-	}
+	return update && c.queueLeafNodeSubUpdate(key.Value(), n)
 }
 
 // Used to force add subjects to the subject map.
@@ -2863,12 +2968,13 @@ func (c *client) forceAddToSmap(subj string) {
 	if c.leaf.smap == nil {
 		return
 	}
-	n := c.leaf.smap[subj]
+	key := unique.Make(subj)
+	n := c.leaf.smap[key]
 	if n != 0 {
 		return
 	}
 	// Place into the map since it was not there.
-	c.leaf.smap[subj] = 1
+	c.leaf.smap[key] = 1
 	c.sendLeafNodeSubUpdate(subj, 1)
 }
 
@@ -2880,23 +2986,36 @@ func (c *client) forceRemoveFromSmap(subj string) {
 	if c.leaf.smap == nil {
 		return
 	}
-	n := c.leaf.smap[subj]
+	key := unique.Make(subj)
+	n := c.leaf.smap[key]
 	if n == 0 {
 		return
 	}
 	n--
 	if n == 0 {
 		// Remove is now zero
-		delete(c.leaf.smap, subj)
+		delete(c.leaf.smap, key)
 		c.sendLeafNodeSubUpdate(subj, 0)
 	} else {
-		c.leaf.smap[subj] = n
+		c.leaf.smap[key] = n
 	}
 }
 
 // Send the subscription interest change to the other side.
 // Lock should be held.
-func (c *client) sendLeafNodeSubUpdate(key string, n int32) {
+func (c *client) sendLeafNodeSubUpdate(key string, n int64) {
+	if c.queueLeafNodeSubUpdate(key, n) {
+		c.flushSignal()
+	}
+}
+
+// Queue the subscription interest change to the other side, without signaling
+// the writeLoop. Returns true if it was queued.
+// Lock should be held.
+func (c *client) queueLeafNodeSubUpdate(key string, n int64) bool {
+	if c.isClosed() {
+		return false
+	}
 	// If we are a spoke, we need to check if we are allowed to send this subscription over to the hub.
 	if c.isSpokeLeafNode() {
 		checkPerms := true
@@ -2915,15 +3034,16 @@ func (c *client) sendLeafNodeSubUpdate(key string, n int32) {
 				subject = key
 			}
 			if !c.canSubscribe(subject) {
-				return
+				return false
 			}
 		}
 	}
 	// If we are here we can send over to the other side.
-	_b := [64]byte{}
+	_b := [256]byte{}
 	b := bytes.NewBuffer(_b[:0])
 	c.writeLeafSub(b, key, n)
-	c.enqueueProto(b.Bytes())
+	c.queueOutbound(b.Bytes())
+	return true
 }
 
 // Helper function to build the key.
@@ -2982,31 +3102,34 @@ func keyFromSubWithOrigin(sub *subscription) string {
 }
 
 // Lock should be held.
-func (c *client) writeLeafSub(w *bytes.Buffer, key string, n int32) {
+func (c *client) writeLeafSub(w *bytes.Buffer, key string, n int64) {
 	if key == _EMPTY_ {
 		return
 	}
 	if n > 0 {
-		w.WriteString("LS+ " + key)
+		w.WriteString("LS+ ")
+		w.WriteString(key)
 		// Check for queue semantics, if found write n.
 		if strings.Contains(key, " ") {
 			w.WriteString(" ")
 			var b [12]byte
 			var i = len(b)
-			for l := n; l > 0; l /= 10 {
+			qw := queueWeight(n)
+			for l := qw; l > 0; l /= 10 {
 				i--
 				b[i] = digits[l%10]
 			}
 			w.Write(b[i:])
 			if c.trace {
-				arg := fmt.Sprintf("%s %d", key, n)
+				arg := fmt.Sprintf("%s %d", key, qw)
 				c.traceOutOp("LS+", []byte(arg))
 			}
 		} else if c.trace {
 			c.traceOutOp("LS+", []byte(key))
 		}
 	} else {
-		w.WriteString("LS- " + key)
+		w.WriteString("LS- ")
+		w.WriteString(key)
 		if c.trace {
 			c.traceOutOp("LS-", []byte(key))
 		}
@@ -3038,14 +3161,12 @@ func (c *client) processLeafSub(argo []byte) (err error) {
 	case 3:
 		sub.queue = args[1]
 		sub.qw = int32(parseSize(args[2]))
-		// TODO: (ik) We should have a non empty queue name and a queue
-		// weight >= 1. For 2.11, we may want to return an error if that
-		// is not the case, but for now just overwrite `delta` if queue
-		// weight is greater than 1 (it is possible after a reconnect/
-		// server restart to receive a queue weight > 1 for a new sub).
-		if sub.qw > 1 {
-			delta = sub.qw
+		// A missing or malformed weight counts as a single member.
+		if sub.qw < 1 {
+			sub.qw = 1
 		}
+		// A new sub can have a weight > 1 after a reconnect or server restart.
+		delta = sub.qw
 	default:
 		return fmt.Errorf("processLeafSub Parse Error: '%s'", arg)
 	}
@@ -3411,6 +3532,12 @@ func (c *client) processInboundLeafMsg(msg []byte) {
 		return
 	}
 
+	// A leafnode only speaks for the account it's bound to.
+	// The system account is trusted to speak for others, like for JetStream API requests.
+	if len(c.pa.reply) > 0 && c.pa.hdr > 0 && acc != srv.SystemAccount() {
+		msg = c.bindLeafClientInfoHeader(acc, msg)
+	}
+
 	// Match the subscriptions. We will use our own L1 map if
 	// it's still valid, avoiding contention on the shared sublist.
 	var r *SublistResult
@@ -3487,10 +3614,8 @@ func (c *client) leafMsgAllowed() bool {
 	// Strip any gateway routing prefix for the permission check.
 	subjectToCheck, isGW := getGWRoutedSubjectOrSelf(wireSubject)
 
-	// Service-import replies (_R_), JS ack subjects ($JS.ACK.)
-	// are internal routing subjects forwarded via LS+ without
-	// permission checks.
-	if isServiceReply(subjectToCheck) || isJSAckSubject(subjectToCheck) {
+	// Service-import replies (_R_) are forwarded via LS+ without permission checks.
+	if isServiceReply(subjectToCheck) {
 		return true
 	}
 
@@ -3530,7 +3655,7 @@ func (c *client) leafMsgAllowed() bool {
 // based on the permissions received over INFO and any local deny_imports.
 // At least a read lock must be held.
 func (c *client) leafReceiveAllowed(subject []byte) bool {
-	return c.canSubscribeInternal(bytesToString(subject))
+	return c.canSubscribeInternal(bytesToString(subject), false)
 }
 
 // Returns true if the hub side ACLs allow the remote leaf to send
@@ -3548,7 +3673,7 @@ func (c *client) leafSendAllowed(bsubject []byte) bool {
 	}
 
 	allowed := true
-	if perms.Allow != nil && !strings.HasPrefix(subject, mqttPrefix) {
+	if perms.Allow != nil {
 		allowed = false
 		for _, allowSubj := range perms.Allow {
 			if matchLiteral(subject, allowSubj) {

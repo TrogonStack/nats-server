@@ -2054,6 +2054,43 @@ func TestAccountTrackLatencyRemoteLeaks(t *testing.T) {
 	})
 }
 
+func TestAccountServiceExportResponseThresholdTimerStoppedOnShutdown(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		accounts {
+			A { users = [{user: a, password: a}], exports = [{service: "svc"}] }
+			B { users = [{user: b, password: b}], imports = [{service: {account: A, subject: "svc"}}] }
+		}
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	ncA := natsConnect(t, s.ClientURL(), nats.UserInfo("a", "a"))
+	defer ncA.Close()
+	natsSub(t, ncA, "svc", func(m *nats.Msg) { m.Respond([]byte("ok")) })
+	natsFlush(t, ncA)
+
+	ncB := natsConnect(t, s.ClientURL(), nats.UserInfo("b", "b"))
+	defer ncB.Close()
+	_, err := ncB.Request("svc", nil, time.Second)
+	require_NoError(t, err)
+
+	acc, err := s.LookupAccount("A")
+	require_NoError(t, err)
+	rtmrSet := func() bool {
+		acc.mu.RLock()
+		defer acc.mu.RUnlock()
+		return acc.exports.services["svc"].rtmr != nil
+	}
+	// The request armed the timer, which runs for the response threshold.
+	require_True(t, rtmrSet())
+
+	// A timer left running holds the account, and through it the server,
+	// until it fires.
+	s.Shutdown()
+	require_False(t, rtmrSet())
+}
+
 func TestCrossAccountServiceResponseTypes(t *testing.T) {
 	s, fooAcc, barAcc := simpleAccountServer(t)
 	defer s.Shutdown()
@@ -3419,6 +3456,66 @@ func BenchmarkNewRouteReply(b *testing.B) {
 	}
 }
 
+// A reply prefix must not be handed out before the wildcard subscription
+// for service import responses is registered, otherwise replies published
+// to it are dropped.
+func TestAccountNewServiceReplyWaitsForSubscription(t *testing.T) {
+	opts := defaultServerOptions
+	s := New(&opts)
+	a, err := s.RegisterAccount("SVC_REPLY")
+	require_NoError(t, err)
+
+	a.mu.Lock()
+	require_True(t, a.siReply == nil)
+	ic := a.internalClient()
+	a.mu.Unlock()
+	require_NotNil(t, ic)
+
+	// Block the first caller while it registers the subscription.
+	ic.mu.Lock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			ic.mu.Unlock()
+		}
+	}()
+
+	replies := make(chan []byte, 2)
+	go func() { replies <- a.newServiceReply(false) }()
+
+	// Wait for the first caller to have created the prefix.
+	checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+		a.mu.RLock()
+		defer a.mu.RUnlock()
+		if a.siReply == nil {
+			return fmt.Errorf("reply prefix not created yet")
+		}
+		return nil
+	})
+
+	// A second caller must wait, the subscription is not registered yet.
+	go func() { replies <- a.newServiceReply(false) }()
+	select {
+	case r := <-replies:
+		t.Fatalf("Got reply %q before the subscription was registered", r)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	ic.mu.Unlock()
+	unlocked = true
+
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-replies:
+			if res := a.sl.Match(string(r)); len(res.psubs) == 0 {
+				t.Fatalf("No subscription for reply %q", r)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Timed out waiting for replies")
+		}
+	}
+}
+
 func TestSamplingHeader(t *testing.T) {
 	test := func(expectSampling bool, h http.Header) {
 		t.Helper()
@@ -4717,4 +4814,150 @@ func BenchmarkReverseRespMapRemoval(b *testing.B) {
 			})
 		}
 	}
+}
+
+func TestAccountMappingsAccountFunctions(t *testing.T) {
+	s, fooAcc, _ := simpleAccountServer(t)
+	defer s.Shutdown()
+	hash := getHash(fooAcc.Name)
+
+	// In the destination.
+	require_NoError(t, fooAcc.AddMapping("orders.*", "{{account-hash()}}.orders.{{wildcard(1)}}"))
+	ndest, ok := fooAcc.selectMappedSubject("orders.new")
+	require_True(t, ok)
+	require_Equal(t, ndest, hash+".orders.new")
+
+	// In the source.
+	require_NoError(t, fooAcc.AddMapping("in.{{account-hash()}}.*", "out.{{wildcard(1)}}"))
+	ndest, ok = fooAcc.selectMappedSubject("in." + hash + ".x")
+	require_True(t, ok)
+	require_Equal(t, ndest, "out.x")
+	// Removing with the configured form works.
+	require_True(t, fooAcc.RemoveMapping("in.{{account-hash()}}.*"))
+	_, ok = fooAcc.selectMappedSubject("in." + hash + ".x")
+	require_False(t, ok)
+
+	// Functions that need an import or leafnode context are not available in mappings, and arguments are checked.
+	for _, dest := range []string{
+		"{{account-hash-import()}}", "{{account-hash-leaf-remote()}}",
+		"{{account-hash(x)}}", "{{account-hash-import(x)}}", "{{account-hash(a,b)}}",
+	} {
+		require_Error(t, fooAcc.AddMapping("b", dest), ErrInvalidMappingDestination)
+	}
+	require_Error(t, fooAcc.AddMapping("{{account-hash-import()}}", "b"), ErrMappingFunctionNotAvailable)
+}
+
+func TestAccountImportExportAccountFunctions(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		accounts: {
+			EXP: {
+				users: [ {user: exp, password: pwd} ]
+				exports [
+					{ stream: "events.{{account-hash()}}.>" }
+					{ service: "req.{{account-hash()}}.*" }
+				]
+			}
+			IMP: {
+				users: [ {user: imp, password: pwd} ]
+				imports [
+					{ stream: { subject: "events.{{account-hash-import()}}.>", account: EXP }, prefix: "from.{{account-hash()}}" }
+					{ service: { subject: "req.{{account-hash-import()}}.*", account: EXP }, to: "svc.{{account-hash()}}.*" }
+				]
+			}
+		}
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	expHash, impHash := getHash("EXP"), getHash("IMP")
+	exp, err := s.LookupAccount("EXP")
+	require_NoError(t, err)
+	exp.mu.RLock()
+	_, hasStream := exp.exports.streams["events."+expHash+".>"]
+	_, hasService := exp.exports.services["req."+expHash+".*"]
+	exp.mu.RUnlock()
+	require_True(t, hasStream)
+	require_True(t, hasService)
+
+	ncExp := natsConnect(t, s.ClientURL(), nats.UserInfo("exp", "pwd"))
+	defer ncExp.Close()
+	ncImp := natsConnect(t, s.ClientURL(), nats.UserInfo("imp", "pwd"))
+	defer ncImp.Close()
+
+	// Stream import with a prefix.
+	sub := natsSubSync(t, ncImp, "from."+impHash+".events."+expHash+".>")
+	natsFlush(t, ncImp)
+	natsPub(t, ncExp, "events."+expHash+".a.b", []byte("hello"))
+	m := natsNexMsg(t, sub, time.Second)
+	require_Equal(t, m.Subject, "from."+impHash+".events."+expHash+".a.b")
+
+	// Service import with a wildcard local subject.
+	_, err = ncExp.Subscribe("req."+expHash+".*", func(m *nats.Msg) { m.Respond([]byte("ok")) })
+	require_NoError(t, err)
+	natsFlush(t, ncExp)
+	resp, err := ncImp.Request("svc."+impHash+".hello", nil, time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(resp.Data), "ok")
+}
+
+func TestAccountImportExportAccountFunctionsConfigErrors(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		conf     string
+		expected string
+	}{
+		{"import function in export", `accounts: { A: { exports [ { stream: "x.{{account-hash-import()}}" } ] } }`, "not available"},
+		{"leafnode function in import", `accounts: { A: { exports [ { stream: "x.>" } ] }, B: { imports [ { stream: { subject: "x.{{account-hash-leaf-remote()}}", account: A } } ] } }`, "not available"},
+		{"bad arguments", `accounts: { A: { exports [ { service: "x.{{account-hash(a,b)}}" } ] } }`, "too many arguments"},
+		{"mapping", `accounts: { A: { mappings: { "foo": "{{account-hash-import()}}" } } }`, "not available"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conf := createConfFile(t, []byte("listen: 127.0.0.1:-1\n"+test.conf))
+			_, err := ProcessConfigFile(conf)
+			require_Error(t, err)
+			require_Contains(t, err.Error(), test.expected)
+		})
+	}
+}
+
+func TestAccountUserPermissionsAccountFunctionsNotResolved(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		accounts: {
+			A: {
+				users: [ {user: a, password: pwd, permissions: {
+					publish: { allow: ["ok.>", "{{account-hash()}}.>"], deny: "deny.{{account-hash()}}" }
+					subscribe: { deny: ["deny.{{account-hash()}}.>", "deny.{{account-hash()}} q"] }
+				} } ]
+			}
+		}
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	hash := getHash("A")
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("a", "pwd"))
+	defer nc.Close()
+
+	var c *client
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		for _, cli := range s.clients {
+			c = cli
+			return nil
+		}
+		return fmt.Errorf("client not registered yet")
+	})
+	// Account scoped mapping functions are only resolved in leafnode remote deny lists,
+	// in user permissions they are plain literal tokens.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require_False(t, c.perms.pub.allow.HasInterest(hash+".foo"))
+	require_True(t, c.perms.pub.allow.HasInterest("{{account-hash()}}.foo"))
+	require_False(t, c.perms.pub.deny.HasInterest("deny."+hash))
+	require_True(t, c.perms.pub.deny.HasInterest("deny.{{account-hash()}}"))
+	require_False(t, c.perms.sub.deny.HasInterest("deny."+hash+".x"))
+	require_True(t, c.perms.sub.deny.HasInterest("deny.{{account-hash()}}.x"))
 }

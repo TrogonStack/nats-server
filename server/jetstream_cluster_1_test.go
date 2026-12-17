@@ -3976,7 +3976,7 @@ func TestJetStreamClusterPeerRemovalAndStreamReassignmentOnNewServer(t *testing.
 	sjs := ml.getJetStream()
 	sjs.mu.RLock()
 	defer sjs.mu.RUnlock()
-	sa := sjs.streamAssignment(globalAccountName, "TEST")
+	sa := sjs.streamAssignmentOrInflight(globalAccountName, "TEST")
 	require_NotNil(t, sa)
 	require_Len(t, len(sa.Group.Excluded), 0)
 }
@@ -4178,8 +4178,8 @@ func TestJetStreamClusterUnderReplicatedNotMigrating(t *testing.T) {
 		require_NotNil(t, l)
 		ljs := l.getJetStream()
 		ljs.mu.RLock()
-		sa := ljs.streamAssignment(globalAccountName, "TEST")
-		ca := ljs.consumerAssignment(globalAccountName, "TEST", "dur")
+		sa := ljs.streamAssignmentOrInflight(globalAccountName, "TEST")
+		ca := ljs.consumerAssignmentOrInflight(globalAccountName, "TEST", "dur")
 		streamChurning := sa != nil && sa.Group != nil && sa.Group.Desired != nil
 		consumerChurning := ca != nil && ca.Group != nil && ca.Group.Desired != nil
 		ljs.mu.RUnlock()
@@ -4683,7 +4683,7 @@ func TestJetStreamClusterAccountUsageAfterServerRemove(t *testing.T) {
 
 	c.waitOnPeerCount(3)
 	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
-		si, err := js.StreamInfo("TEST")
+		si, err := js.StreamInfo("TEST", nats.MaxWait(time.Second))
 		if err != nil {
 			return err
 		}
@@ -4742,7 +4742,7 @@ func TestJetStreamClusterStreamPeerRemoveNoReplacementIsRejected(t *testing.T) {
 
 			sjs := ml.getJetStream()
 			sjs.mu.RLock()
-			sa := sjs.streamAssignment(globalAccountName, "TEST")
+			sa := sjs.streamAssignmentOrInflight(globalAccountName, "TEST")
 			peers := append([]string(nil), sa.Group.Peers...)
 			sjs.mu.RUnlock()
 			require_Len(t, len(peers), 3)
@@ -4778,6 +4778,16 @@ func TestJetStreamClusterStreamPeerRemoveNoReplacementIsRejected(t *testing.T) {
 				require_True(t, slices.Equal(sa.Group.Peers, peers))
 				require_True(t, sjs.cluster.inflightStreams[globalAccountName]["TEST"] == nil)
 			}
+			// The meta leader could still be applying the create.
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				sjs := ml.getJetStream()
+				sjs.mu.RLock()
+				defer sjs.mu.RUnlock()
+				if sjs.cluster.inflightStreams[globalAccountName]["TEST"] != nil {
+					return errors.New("stream assignment still inflight")
+				}
+				return nil
+			})
 			checkPeers()
 
 			// A meta leader change runs reconcilePeerAssignments, which must find
@@ -5362,7 +5372,7 @@ func TestJetStreamClusterConsumerPeerRemoveAndEvacuateMatrix(t *testing.T) {
 
 			sjs := ml.getJetStream()
 			sjs.mu.RLock()
-			sa := sjs.streamAssignment(globalAccountName, stream)
+			sa := sjs.streamAssignmentOrInflight(globalAccountName, stream)
 			streamPeers := append([]string(nil), sa.Group.Peers...)
 			sjs.mu.RUnlock()
 			require_Len(t, len(streamPeers), test.streamReplicas)
@@ -5473,7 +5483,7 @@ func TestJetStreamClusterConsumerPeerRemoveNoReplacementIsRejected(t *testing.T)
 
 			sjs := ml.getJetStream()
 			sjs.mu.RLock()
-			ca := sjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
+			ca := sjs.consumerAssignmentOrInflight(globalAccountName, "TEST", "CONSUMER")
 			peers := append([]string(nil), ca.Group.Peers...)
 			sjs.mu.RUnlock()
 			require_Len(t, len(peers), 3)
@@ -5506,6 +5516,16 @@ func TestJetStreamClusterConsumerPeerRemoveNoReplacementIsRejected(t *testing.T)
 				require_True(t, slices.Equal(ca.Group.Peers, peers))
 				require_True(t, sjs.cluster.inflightConsumers[globalAccountName]["TEST"]["CONSUMER"] == nil)
 			}
+			// The meta leader could still be applying the create.
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				sjs := ml.getJetStream()
+				sjs.mu.RLock()
+				defer sjs.mu.RUnlock()
+				if sjs.cluster.inflightConsumers[globalAccountName]["TEST"]["CONSUMER"] != nil {
+					return errors.New("consumer assignment still inflight")
+				}
+				return nil
+			})
 			checkPeers()
 
 			// A meta leader change runs reconcilePeerAssignments, which must find
@@ -5564,7 +5584,7 @@ func TestJetStreamClusterConsumerPeerRemoveInvalidRequestIsRejected(t *testing.T
 
 	sjs := ml.getJetStream()
 	sjs.mu.RLock()
-	ca := sjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
+	ca := sjs.consumerAssignmentOrInflight(globalAccountName, "TEST", "CONSUMER")
 	peers := append([]string(nil), ca.Group.Peers...)
 	sjs.mu.RUnlock()
 	require_Len(t, len(peers), 1)
@@ -5614,7 +5634,7 @@ func TestJetStreamClusterConsumerPeerRemoveInvalidRequestIsRejected(t *testing.T
 			// The consumer that was named is left where it was.
 			sjs.mu.RLock()
 			defer sjs.mu.RUnlock()
-			ca := sjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
+			ca := sjs.consumerAssignmentOrInflight(globalAccountName, "TEST", "CONSUMER")
 			require_NotNil(t, ca)
 			require_True(t, slices.Equal(ca.Group.Peers, peers))
 		})
@@ -9528,8 +9548,12 @@ func TestJetStreamClusterProcessClusterUpdateStreamNilStreamAssignment(t *testin
 	s := c.randomServer()
 	acc, err := s.lookupAccount(globalAccountName)
 	require_NoError(t, err)
-	mset, err := acc.lookupStream("TEST")
-	require_NoError(t, err)
+	// Only the stream leader is known to have created the stream when it responds.
+	var mset *stream
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		mset, err = acc.lookupStream("TEST")
+		return err
+	})
 
 	// Capture osa and build a sa that reflects the post-restart meta-replay
 	// conditions: a scale-up path where both the old and new raftGroup nodes
@@ -10364,6 +10388,8 @@ func TestJetStreamClusterStreamHealthCheckStreamCatchup(t *testing.T) {
 	require_NoError(t, err)
 	sjs.mu.Lock()
 	sa := sjs.streamAssignment(globalAccountName, "TEST")
+	// Not a new stream anymore, so it gets no grace while starting.
+	sa.Created = time.Time{}
 	sjs.mu.Unlock()
 
 	require_NoError(t, sjs.isStreamHealthy(acc, sa))
@@ -10398,21 +10424,6 @@ func TestJetStreamClusterConsumerHealthCheckMustNotRecreate(t *testing.T) {
 				sjs.mu.RUnlock()
 				if ca == nil {
 					return fmt.Errorf("stream assignment not found on %s", s.Name())
-				}
-			}
-			return nil
-		})
-	}
-	waitForNoConsumerAssignments := func() {
-		t.Helper()
-		checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
-			for _, s := range c.servers {
-				sjs := s.getJetStream()
-				sjs.mu.RLock()
-				ca := sjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
-				sjs.mu.RUnlock()
-				if ca != nil {
-					return fmt.Errorf("stream assignment still available on %s", s.Name())
 				}
 			}
 			return nil
@@ -10498,7 +10509,18 @@ func TestJetStreamClusterConsumerHealthCheckMustNotRecreate(t *testing.T) {
 
 	err = js.DeleteConsumer("TEST", "CONSUMER")
 	require_NoError(t, err)
-	waitForNoConsumerAssignments()
+
+	// Wait for deletion to clear the node on the other replica,
+	// otherwise cleanup could later remove the node that is
+	// restored below.
+	checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
+		sjs.mu.RLock()
+		defer sjs.mu.RUnlock()
+		if ca.Group.node != nil {
+			return errors.New("consumer node cleanup still in progress")
+		}
+		return nil
+	})
 
 	// Underlying layer would be aware the health check made a copy.
 	// So we sneakily set these values back, which simulates a race condition where
@@ -10872,6 +10894,16 @@ func TestJetStreamClusterProcessStreamAssignmentResults(t *testing.T) {
 	require_NoError(t, err)
 	mjs.processStreamAssignmentResults(nil, nil, nil, _EMPTY_, _EMPTY_, badAcc)
 
+	// The stream leader responds to a create, wait for the meta leader to apply it.
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		mjs.mu.RLock()
+		defer mjs.mu.RUnlock()
+		if mjs.streamAssignment(globalAccountName, "TEST") == nil {
+			return errors.New("stream assignment not applied")
+		}
+		return nil
+	})
+
 	// Reset the assignment so it's treated as not-yet-responded, and ensure we're
 	// inside the canDelete window.
 	mjs.mu.Lock()
@@ -10931,6 +10963,16 @@ func TestJetStreamClusterProcessStreamAssignmentResultsRetry(t *testing.T) {
 	ml := sc.leader()
 	require_NotNil(t, ml)
 	mjs := ml.getJetStream()
+
+	// The stream leader responds to a create, wait for the meta leader to apply it.
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		mjs.mu.RLock()
+		defer mjs.mu.RUnlock()
+		if mjs.streamAssignment(globalAccountName, "TEST") == nil {
+			return errors.New("stream assignment not applied")
+		}
+		return nil
+	})
 
 	// Determine the assigned cluster and an alternate to retry into.
 	mjs.mu.Lock()
@@ -11005,6 +11047,16 @@ func TestJetStreamClusterProcessConsumerAssignmentResults(t *testing.T) {
 	badAcc, err := json.Marshal(&consumerAssignmentResult{Account: "DOES_NOT_EXIST", Stream: "TEST", Consumer: "CONSUMER"})
 	require_NoError(t, err)
 	mjs.processConsumerAssignmentResults(nil, nil, nil, _EMPTY_, _EMPTY_, badAcc)
+
+	// The consumer leader responds to a create, wait for the meta leader to apply it.
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		mjs.mu.RLock()
+		defer mjs.mu.RUnlock()
+		if mjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER") == nil {
+			return errors.New("consumer assignment not applied")
+		}
+		return nil
+	})
 
 	mjs.mu.Lock()
 	ca := mjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
@@ -11129,6 +11181,10 @@ func TestJetStreamClusterConsumerHealthCheckUnmappedDuringMigration(t *testing.T
 	sjs.mu.RUnlock()
 	require_NotNil(t, sa)
 	require_NotNil(t, ca)
+	// Not a new consumer anymore, so it gets no grace while starting.
+	sjs.mu.Lock()
+	ca.Created = time.Time{}
+	sjs.mu.Unlock()
 
 	// Healthy to start with.
 	require_NoError(t, sjs.isConsumerHealthy(mset, sa, "CONSUMER", ca))
@@ -11566,6 +11622,43 @@ func TestJetStreamClusterAccountStatsForReplicatedStreams(t *testing.T) {
 	// during the nrg propsal to the R5 peers.
 	require_True(t, accStats.Sent.Msgs >= 50)
 	require_True(t, accStats.Sent.Bytes >= accStats.Received.Bytes*4)
+}
+
+func TestJetStreamClusterConsumerSnapshotOnShutdown(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("foo", "C")
+	require_NoError(t, err)
+
+	s := c.consumerLeader(globalAccountName, "TEST", "C")
+	require_NotNil(t, s)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	n := o.raftNode().(*raft)
+
+	for range 2 {
+		_, err := js.Publish("foo", nil)
+		require_NoError(t, err)
+		msgs := fetchMsgs(t, sub, 1, time.Second)
+		require_NoError(t, msgs[0].AckSync())
+	}
+
+	s.shutdownJetStream()
+
+	n.Lock()
+	snap, err := n.loadLastSnapshot()
+	n.Unlock()
+	require_NoError(t, err)
+	state, err := decodeConsumerState(snap.data)
+	require_NoError(t, err)
+	require_Equal(t, state.AckFloor.Stream, 2)
 }
 
 func TestJetStreamClusterRecreateConsumerFromMetaSnapshot(t *testing.T) {
@@ -12138,7 +12231,7 @@ func TestJetStreamClusterConsumerOnlyDeliverMsgAfterQuorum(t *testing.T) {
 	require_NoError(t, msgs[0].AckSync())
 }
 
-func TestJetStreamClusterConsumerResetPendingDeliveriesOnMaxAckPendingUpdate(t *testing.T) {
+func TestJetStreamClusterConsumerPendingDeliveriesOnMaxAckPendingUpdate(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()
 
@@ -12171,8 +12264,11 @@ func TestJetStreamClusterConsumerResetPendingDeliveriesOnMaxAckPendingUpdate(t *
 	o := mset.lookupConsumer("CONSUMER")
 	require_NotNil(t, o)
 
+	const reply = "_INBOX.test"
+	const status = "NATS/1.0 409 Batch Completed\r\n\r\n"
 	o.mu.Lock()
-	o.pendingDeliveries = map[uint64]*jsPubMsg{0: getJSPubMsgFromPool()}
+	o.addReplicatedQueuedMsg(newJSPubMsg(reply, "foo", _EMPTY_, nil, nil, o, 1))
+	o.sendPullStatus(reply, []byte(status))
 	o.mu.Unlock()
 
 	// Increasing does not reset pending deliveries.
@@ -12185,15 +12281,21 @@ func TestJetStreamClusterConsumerResetPendingDeliveriesOnMaxAckPendingUpdate(t *
 	o.mu.Unlock()
 	require_Equal(t, l, 1)
 
-	// Decreasing does reset pending deliveries, so we can shrink the map.
+	// Decreasing shrinks the map while preserving in-flight deliveries and statuses.
 	cfg.MaxAckPending--
 	_, err = js.UpdateConsumer("TEST", cfg)
 	require_NoError(t, err)
 
 	o.mu.Lock()
 	l = len(o.pendingDeliveries)
+	wd := o.waitingDeliveries[reply]
+	var queuedStatus string
+	if wd != nil && len(wd.hdrs) == 1 {
+		queuedStatus = string(wd.hdrs[0])
+	}
 	o.mu.Unlock()
-	require_Equal(t, l, 0)
+	require_Equal(t, l, 1)
+	require_Equal(t, queuedStatus, status)
 }
 
 func TestJetStreamClusterConsumerActiveAfterDidNotDeliverOverRoute(t *testing.T) {
@@ -12332,6 +12434,119 @@ func TestJetStreamClusterOfflineR1ConsumerDenyUpdate(t *testing.T) {
 	cfg.Replicas = 3
 	_, err = js.UpdateConsumer("TEST", cfg)
 	require_Error(t, err, NewJSConsumerOfflineError())
+}
+
+func TestJetStreamClusterUnsupportedStreamAndConsumerDenyUpdate(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	ncsys, err := nats.Connect(c.randomServer().ClientURL(), nats.UserInfo("admin", "s3cr3t!"))
+	require_NoError(t, err)
+	defer ncsys.Close()
+
+	// An unsupported stream, and a supported stream with an unsupported consumer.
+	scfg := &nats.StreamConfig{Name: "UNSUPPORTED", Subjects: []string{"foo"}, Replicas: 3}
+	_, err = js.AddStream(scfg)
+	require_NoError(t, err)
+	_, err = js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"bar"}, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", Replicas: 3})
+	require_NoError(t, err)
+	c.waitOnAllCurrent()
+
+	ml := c.leader()
+	sjs := ml.getJetStream()
+	sjs.mu.Lock()
+	meta := sjs.cluster.meta
+	sa := sjs.streamAssignment(globalAccountName, "UNSUPPORTED")
+	sa.Config.Metadata = map[string]string{"_nats.req.level": strconv.Itoa(math.MaxInt)}
+	require_NoError(t, meta.Propose(meta.Term(), encodeUpdateStreamAssignment(sa)))
+	ca := sjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
+	ca.Config.Metadata = map[string]string{"_nats.req.level": strconv.Itoa(math.MaxInt)}
+	require_NoError(t, meta.Propose(meta.Term(), encodeAddConsumerAssignment(ca)))
+	sjs.mu.Unlock()
+
+	checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			js := s.getJetStream()
+			js.mu.RLock()
+			sa := js.streamAssignment(globalAccountName, "UNSUPPORTED")
+			ca := js.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
+			unsupported := sa != nil && sa.unsupported != nil && ca != nil && ca.unsupported != nil
+			js.mu.RUnlock()
+			if !unsupported {
+				return fmt.Errorf("%s has not marked the stream and consumer unsupported", s.Name())
+			}
+		}
+		return nil
+	})
+
+	offlineReason := fmt.Sprintf("unsupported - required API level: %d, current API level: %d", math.MaxInt, JSApiLevel)
+	streamErr := NewJSStreamOfflineReasonError(errors.New(offlineReason))
+	// An unsupported consumer also marks its stream unsupported, which is reported first.
+	consumerStreamErr := NewJSStreamOfflineReasonError(errors.New(`stopped - unsupported consumer "CONSUMER"`))
+
+	request := func(t *testing.T, nc *nats.Conn, subject string, data []byte) error {
+		t.Helper()
+		msg, err := nc.Request(subject, data, 2*time.Second)
+		require_NoError(t, err)
+		var resp ApiResponse
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		if resp.Error == nil {
+			return nil
+		}
+		return resp.Error
+	}
+	consumerRequest := func(t *testing.T, stream string, cfg ConsumerConfig, action ConsumerAction) error {
+		t.Helper()
+		req, err := json.Marshal(&CreateConsumerRequest{Stream: stream, Config: cfg, Action: action})
+		require_NoError(t, err)
+		return request(t, nc, fmt.Sprintf(JSApiDurableCreateT, stream, cfg.Durable), req)
+	}
+
+	for _, test := range []struct {
+		name     string
+		req      func(t *testing.T) error
+		expected error
+	}{
+		{"StreamCreate", func(t *testing.T) error {
+			_, err := js.AddStream(scfg)
+			return err
+		}, streamErr},
+		{"StreamUpdate", func(t *testing.T) error {
+			_, err := js.UpdateStream(&nats.StreamConfig{Name: "UNSUPPORTED", Subjects: []string{"foo"}, Replicas: 3, MaxMsgs: 10})
+			return err
+		}, streamErr},
+		{"StreamCancelMove", func(t *testing.T) error {
+			return request(t, nc, fmt.Sprintf(JSApiStreamCancelMoveT, "UNSUPPORTED"), nil)
+		}, streamErr},
+		{"ServerStreamMove", func(t *testing.T) error {
+			return request(t, ncsys, fmt.Sprintf(JSApiServerStreamMoveT, globalAccountName, "UNSUPPORTED"), []byte("{}"))
+		}, streamErr},
+		{"ServerStreamCancelMove", func(t *testing.T) error {
+			return request(t, ncsys, fmt.Sprintf(JSApiServerStreamCancelMoveT, globalAccountName, "UNSUPPORTED"), nil)
+		}, streamErr},
+		{"ConsumerCreateOnUnsupportedStream", func(t *testing.T) error {
+			return consumerRequest(t, "UNSUPPORTED", ConsumerConfig{Durable: "NEW", Replicas: 3}, ActionCreate)
+		}, streamErr},
+		{"ConsumerCreate", func(t *testing.T) error {
+			return consumerRequest(t, "TEST", ConsumerConfig{Durable: "CONSUMER", Replicas: 3}, ActionCreate)
+		}, consumerStreamErr},
+		{"ConsumerUpdate", func(t *testing.T) error {
+			return consumerRequest(t, "TEST", ConsumerConfig{Durable: "CONSUMER", Replicas: 3, MaxDeliver: 10}, ActionUpdate)
+		}, consumerStreamErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require_Error(t, test.req(t), test.expected)
+		})
+	}
+
+	// Deleting is still allowed.
+	require_NoError(t, js.DeleteConsumer("TEST", "CONSUMER"))
+	require_NoError(t, js.DeleteStream("UNSUPPORTED"))
+	require_NoError(t, js.DeleteStream("TEST"))
 }
 
 func TestJetStreamClusterSnapshotStreamAssetOnShutdown(t *testing.T) {
@@ -16043,7 +16258,7 @@ func TestJetStreamClusterStreamPeerRemovePeerSetDesync(t *testing.T) {
 	// Get the stream's current peer set from the meta leader.
 	mjs := ml.getJetStream()
 	mjs.mu.RLock()
-	sa := mjs.streamAssignment(globalAccountName, "TEST")
+	sa := mjs.streamAssignmentOrInflight(globalAccountName, "TEST")
 	var origPeers []string
 	if sa != nil {
 		origPeers = copyStrings(sa.Group.Peers)
@@ -16578,7 +16793,7 @@ func TestJetStreamClusterRetentionChangeWaitsForConsumerParity(t *testing.T) {
 		mjs := ml.getJetStream()
 		mjs.mu.RLock()
 		defer mjs.mu.RUnlock()
-		ca := mjs.consumerAssignment(globalAccountName, "TEST", cname)
+		ca := mjs.consumerAssignmentOrInflight(globalAccountName, "TEST", cname)
 		if ca == nil || ca.Group == nil {
 			return 0
 		}
@@ -16774,10 +16989,10 @@ func TestJetStreamClusterRetentionChangeOriginSurvivesScale(t *testing.T) {
 		mjs := ml.getJetStream()
 		mjs.mu.RLock()
 		defer mjs.mu.RUnlock()
-		if sa := mjs.streamAssignment(globalAccountName, "TEST"); sa != nil && sa.Group != nil {
+		if sa := mjs.streamAssignmentOrInflight(globalAccountName, "TEST"); sa != nil && sa.Group != nil {
 			speers = sa.Group.Peers
 		}
-		if ca := mjs.consumerAssignment(globalAccountName, "TEST", cname); ca != nil && ca.Group != nil {
+		if ca := mjs.consumerAssignmentOrInflight(globalAccountName, "TEST", cname); ca != nil && ca.Group != nil {
 			cpeers = ca.Group.Peers
 		}
 		return speers, cpeers
@@ -16891,7 +17106,7 @@ func TestJetStreamClusterScaleStackingMoveExclusion(t *testing.T) {
 	mjs.mu.RLock()
 	var replicas, originReplicas int
 	var hasDesired bool
-	if sa := mjs.streamAssignment(globalAccountName, "TEST"); sa != nil && sa.Config != nil && sa.Group != nil {
+	if sa := mjs.streamAssignmentOrInflight(globalAccountName, "TEST"); sa != nil && sa.Config != nil && sa.Group != nil {
 		replicas = sa.Config.Replicas
 		if sa.Group.Desired != nil {
 			hasDesired = true
@@ -16977,7 +17192,7 @@ func TestJetStreamClusterRetentionChangeMoveExclusion(t *testing.T) {
 	require_NoError(t, err)
 
 	mjs.mu.RLock()
-	sa := mjs.streamAssignment(globalAccountName, "TEST")
+	sa := mjs.streamAssignmentOrInflight(globalAccountName, "TEST")
 	var hasDesired, isMove bool
 	var originReplicas int
 	if sa != nil && sa.Group != nil && sa.Group.Desired != nil {

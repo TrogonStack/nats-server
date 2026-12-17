@@ -16,7 +16,9 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"crypto/fips140"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -24,6 +26,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -38,7 +41,7 @@ import (
 )
 
 // Helper function to decode an auth request.
-func decodeAuthRequest(t *testing.T, ejwt []byte) (string, *jwt.ServerID, *jwt.ClientInformation, *jwt.ConnectOptions, *jwt.ClientTLS) {
+func decodeAuthRequest(t testing.TB, ejwt []byte) (string, *jwt.ServerID, *jwt.ClientInformation, *jwt.ConnectOptions, *jwt.ClientTLS) {
 	t.Helper()
 	ac, err := jwt.DecodeAuthorizationRequestClaims(string(ejwt))
 	require_NoError(t, err)
@@ -118,7 +121,7 @@ const (
 	authCalloutIssuerSK   = "SAAE46BB675HKZKSVJEUZAKKWIV6BJJO6XYE46Z3ZHO7TCI647M3V42IJE"
 )
 
-func serviceResponse(t *testing.T, userID string, serverID string, uJwt string, errMsg string, expires time.Duration) []byte {
+func serviceResponse(t testing.TB, userID string, serverID string, uJwt string, errMsg string, expires time.Duration) []byte {
 	cr := jwt.NewAuthorizationResponseClaims(userID)
 	cr.Audience = serverID
 	cr.Error = errMsg
@@ -150,7 +153,7 @@ func newScopedRole(t *testing.T, role string, pub []string, sub []string, allowR
 }
 
 // Will create a signed user jwt as an authorized user.
-func createAuthUser(t *testing.T, user, name, account, issuerAccount string, akp nkeys.KeyPair, expires time.Duration, limits *jwt.UserPermissionLimits) string {
+func createAuthUser(t testing.TB, user, name, account, issuerAccount string, akp nkeys.KeyPair, expires time.Duration, limits *jwt.UserPermissionLimits) string {
 	t.Helper()
 
 	if akp == nil {
@@ -277,6 +280,102 @@ func (at *authTest) Cleanup() {
 	}
 }
 
+func TestAuthCalloutReloadAuthChanges(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		authorization {
+			users: [
+				{ user: auth, password: pwd }
+				{ user: other, password: pwd, permissions: { publish: [foo] } }
+			]
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				auth_users: [auth]
+			}
+		}
+	`
+	handler := func(m *nats.Msg) {
+		user, si, _, _, _ := decodeAuthRequest(t, m.Data)
+		ujwt := createAuthUser(t, user, "", globalAccountName, "", nil, 0, nil)
+		m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
+	}
+	at := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer at.Cleanup()
+	require_NoError(t, at.authClient.Flush())
+	closed := make(chan struct{}, 1)
+	nc := at.Connect(nats.UserInfo("external", "pwd"), nats.NoReconnect(),
+		nats.ClosedHandler(func(*nats.Conn) { closed <- struct{}{} }))
+	defer nc.Close()
+
+	// An unchanged reload and non-auth changes must preserve the connection,
+	// even though diffOptions always schedules authorization reloads.
+	for _, suffix := range []string{"", "\nlogtime: false\n"} {
+		changeCurrentConfigContentWithNewContent(t, at.conf, []byte(conf+suffix))
+		require_NoError(t, at.srv.Reload())
+		require_NoError(t, nc.Flush())
+	}
+
+	// Permissions do not change callout authentication.
+	for _, updated := range []string{
+		strings.Replace(conf, "publish: [foo]", "publish: [bar]", 1),
+	} {
+		changeCurrentConfigContentWithNewContent(t, at.conf, []byte(updated))
+		require_NoError(t, at.srv.Reload())
+		require_NoError(t, nc.Flush())
+	}
+
+	// Server tags are inputs to the callout decision.
+	changeCurrentConfigContentWithNewContent(t, at.conf, []byte(conf+"\nserver_tags: [updated]\n"))
+	require_NoError(t, at.srv.Reload())
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Tag change did not disconnect the callout client")
+	}
+}
+
+func TestAuthCalloutReloadDelegatedProxyRequired(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		accounts {
+			AUTH { users: [{user: auth, password: pwd}] }
+			APP { users: [{user: delegated, password: pwd, proxy_required: false}] }
+		}
+		authorization {
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				account: AUTH
+				auth_users: [auth]
+			}
+		}
+	`
+	handler := func(m *nats.Msg) {
+		user, si, _, _, _ := decodeAuthRequest(t, m.Data)
+		ujwt := createAuthUser(t, user, "callout-identity", "APP", "", nil, 0, nil)
+		m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
+	}
+	at := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer at.Cleanup()
+	require_NoError(t, at.authClient.Flush())
+	closed := make(chan struct{}, 1)
+	nc := at.Connect(nats.UserInfo("delegated", "pwd"), nats.NoReconnect(),
+		nats.ClosedHandler(func(*nats.Conn) { closed <- struct{}{} }))
+	require_NoError(t, nc.Flush())
+
+	updated := strings.Replace(conf, "proxy_required: false", "proxy_required: true", 1)
+	changeCurrentConfigContentWithNewContent(t, at.conf, []byte(updated))
+	require_NoError(t, at.srv.Reload())
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Delegated client remained connected after proxy policy changed")
+	}
+	// The callout still approves, but the static proxy requirement must win.
+	_, err := at.NewClient(nats.UserInfo("delegated", "pwd"), nats.NoReconnect())
+	require_Error(t, err)
+	require_NoError(t, at.authClient.Flush())
+}
+
 func TestAuthCalloutBasics(t *testing.T) {
 	conf := `
 		listen: "127.0.0.1:-1"
@@ -303,6 +402,7 @@ func TestAuthCalloutBasics(t *testing.T) {
 			var j jwt.UserPermissionLimits
 			j.Pub.Allow.Add("$SYS.>")
 			j.Payload = 1024
+			j.Subs = 10
 			if opts.Token == "SECRET_TOKEN" {
 				// Token MUST NOT be exposed in user info.
 				require_Equal(t, ci.User, "[REDACTED]")
@@ -331,6 +431,8 @@ func TestAuthCalloutBasics(t *testing.T) {
 	// This one will use callout since not defined in server config.
 	nc := at.Connect(nats.UserInfo("dlc", "zzz"))
 	defer nc.Close()
+	// Limits from the callout response must be applied.
+	requireClientLimits(t, at.srv, nc, 1024, 10)
 
 	resp, err := nc.Request(userDirectInfoSubj, nil, time.Second)
 	require_NoError(t, err)
@@ -347,13 +449,18 @@ func TestAuthCalloutBasics(t *testing.T) {
 		Permissions: &Permissions{
 			Publish: &SubjectPermission{
 				Allow: []string{"$SYS.>"},
-				Deny:  []string{AuthCalloutSubject}, // Will be auto-added since in auth account.
+				Deny:  []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
 			},
-			Subscribe: &SubjectPermission{},
+			Subscribe: &SubjectPermission{
+				Deny: []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
+			},
 		},
 	}
 	expires := userInfo.Expires
 	userInfo.Expires = 0
+	// Deny order isn't fixed.
+	slices.Sort(userInfo.Permissions.Publish.Deny)
+	slices.Sort(userInfo.Permissions.Subscribe.Deny)
 	if !reflect.DeepEqual(dlc, userInfo) {
 		t.Fatalf("User info for %q did not match", "dlc")
 	}
@@ -381,13 +488,18 @@ func TestAuthCalloutBasics(t *testing.T) {
 		Permissions: &Permissions{
 			Publish: &SubjectPermission{
 				Allow: []string{"$SYS.>"},
-				Deny:  []string{AuthCalloutSubject}, // Will be auto-added since in auth account.
+				Deny:  []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
 			},
-			Subscribe: &SubjectPermission{},
+			Subscribe: &SubjectPermission{
+				Deny: []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
+			},
 		},
 	}
 	expires = userInfo.Expires
 	userInfo.Expires = 0
+	// Deny order isn't fixed.
+	slices.Sort(userInfo.Permissions.Publish.Deny)
+	slices.Sort(userInfo.Permissions.Subscribe.Deny)
 	if !reflect.DeepEqual(dlc, userInfo) {
 		t.Fatalf("User info for %q did not match", "dlc")
 	}
@@ -449,7 +561,7 @@ func TestAuthCalloutMQTTJwtPassedInConnectOptions(t *testing.T) {
 		}
 	`, storeDir)
 
-	ukp, err := nkeys.CreateUser()
+	ukp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	upub, err := ukp.PublicKey()
 	require_NoError(t, err)
@@ -583,6 +695,73 @@ func TestAuthCalloutMultiAccounts(t *testing.T) {
 
 	require_True(t, userInfo.UserID == "dlc")
 	require_True(t, userInfo.Account == "BAZ")
+}
+
+func TestAuthCalloutReloadAccountMaxConnections(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		accounts {
+			AUTH { users [ {user: "auth", password: "pwd"} ] }
+			FOO { limits { max_connections: 3 } }
+		}
+		authorization {
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				account: AUTH
+				auth_users: [ auth ]
+			}
+		}
+	`
+	var callouts atomic.Uint32
+	handler := func(m *nats.Msg) {
+		callouts.Add(1)
+		user, si, _, _, _ := decodeAuthRequest(t, m.Data)
+		ujwt := createAuthUser(t, user, "", "FOO", "", nil, 0, nil)
+		m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
+	}
+	at := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer at.Cleanup()
+	require_NoError(t, at.authClient.Flush())
+	closed := make(chan *nats.Conn, 2)
+	connect := func() *nats.Conn {
+		return at.Connect(nats.UserInfo("external", "pwd"), nats.NoReconnect(),
+			nats.ClosedHandler(func(nc *nats.Conn) { closed <- nc }))
+	}
+	clients := []*nats.Conn{connect(), connect()}
+	reload := func(limit int) {
+		t.Helper()
+		updated := strings.Replace(conf, "max_connections: 3", fmt.Sprintf("max_connections: %d", limit), 1)
+		changeCurrentConfigContentWithNewContent(t, at.conf, []byte(updated))
+		require_NoError(t, at.srv.Reload())
+	}
+
+	// Existing connections may fill the limit, including on unchanged reloads.
+	for range 2 {
+		reload(2)
+		for _, nc := range clients {
+			require_NoError(t, nc.Flush())
+		}
+	}
+
+	// Lowering the limit below the current count must close only the excess.
+	reload(1)
+	var disconnected *nats.Conn
+	select {
+	case disconnected = <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reload did not enforce the account connection limit")
+	}
+	require_Error(t, disconnected.LastError())
+	require_Contains(t, disconnected.LastError().Error(), ErrTooManyAccountConnections.Error())
+	for _, nc := range clients {
+		if nc != disconnected {
+			require_NoError(t, nc.Flush())
+		}
+	}
+	acc, err := at.srv.LookupAccount("FOO")
+	require_NoError(t, err)
+	require_Equal(t, acc.NumLocalConnections(), 1)
+	require_Equal(t, callouts.Load(), uint32(2))
 }
 
 func TestAuthCalloutNotInvokedOnAccountMaxConnections(t *testing.T) {
@@ -925,6 +1104,79 @@ func TestAuthCalloutClientTLSCerts(t *testing.T) {
 	require_True(t, userInfo.Account == "FOO")
 }
 
+func TestAuthCalloutOptionalClientTLSCerts(t *testing.T) {
+	conf := `
+		listen: "localhost:-1"
+		tls {
+			cert_file: "../test/configs/certs/tlsauth/server.pem"
+			key_file: "../test/configs/certs/tlsauth/server-key.pem"
+			ca_file: "../test/configs/certs/tlsauth/ca.pem"
+			verify: optional
+		}
+		accounts {
+			AUTH { users [ {user: "auth", password: "pwd"} ] }
+			FOO {}
+		}
+		authorization {
+			timeout: 1s
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				account: AUTH
+				auth_users: [ auth ]
+			}
+		}
+	`
+	certPEM, err := os.ReadFile("../test/configs/certs/tlsauth/client2.pem")
+	require_NoError(t, err)
+	certBlock, _ := pem.Decode(certPEM)
+	require_NotNil(t, certBlock)
+
+	for _, withCert := range []bool{true, false} {
+		t.Run(fmt.Sprintf("%v", withCert), func(t *testing.T) {
+			seen := make(chan *jwt.ClientTLS, 1)
+			handler := func(m *nats.Msg) {
+				user, si, _, _, ctls := decodeAuthRequest(t, m.Data)
+				seen <- ctls
+				ujwt := createAuthUser(t, user, "client", "FOO", "", nil, 0, nil)
+				require_NoError(t, m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0)))
+			}
+			ac := NewAuthTest(t, conf, handler,
+				nats.UserInfo("auth", "pwd"),
+				nats.RootCAs("../test/configs/certs/tlsauth/ca.pem"),
+			)
+			defer ac.Cleanup()
+
+			clientOpts := []nats.Option{
+				nats.RootCAs("../test/configs/certs/tlsauth/ca.pem"),
+				nats.NoReconnect(),
+			}
+			if withCert {
+				clientOpts = append(clientOpts, nats.ClientCert(
+					"../test/configs/certs/tlsauth/client2.pem",
+					"../test/configs/certs/tlsauth/client2-key.pem"),
+				)
+			}
+			nc := ac.Connect(clientOpts...)
+			defer nc.Close()
+
+			ctls := require_ChanRead(t, seen, time.Second)
+			require_NotNil(t, ctls)
+			require_NotEqual(t, ctls.Version, "")
+			require_NotEqual(t, ctls.Cipher, "")
+			require_Equal(t, len(ctls.Certs), 0)
+			if withCert {
+				require_Equal(t, len(ctls.VerifiedChains), 1)
+				require_Equal(t, len(ctls.VerifiedChains[0]), 2)
+				block, _ := pem.Decode([]byte(ctls.VerifiedChains[0][0]))
+				require_NotNil(t, block)
+				require_True(t, bytes.Equal(block.Bytes, certBlock.Bytes))
+			} else {
+				require_Equal(t, len(ctls.VerifiedChains), 0)
+			}
+		})
+	}
+}
+
 func TestAuthCalloutVerifiedUserCalloutsWithSig(t *testing.T) {
 	conf := `
 		listen: "127.0.0.1:-1"
@@ -985,11 +1237,16 @@ func TestAuthCalloutVerifiedUserCalloutsWithSig(t *testing.T) {
 		AccountName: globalAccountName,
 		Permissions: &Permissions{
 			Publish: &SubjectPermission{
-				Deny: []string{AuthCalloutSubject}, // Will be auto-added since in auth account.
+				Deny: []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
 			},
-			Subscribe: &SubjectPermission{},
+			Subscribe: &SubjectPermission{
+				Deny: []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
+			},
 		},
 	}
+	// Deny order isn't fixed.
+	slices.Sort(userInfo.Permissions.Publish.Deny)
+	slices.Sort(userInfo.Permissions.Subscribe.Deny)
 	if !reflect.DeepEqual(dlc, userInfo) {
 		t.Fatalf("User info for %q did not match", "dlc")
 	}
@@ -998,7 +1255,7 @@ func TestAuthCalloutVerifiedUserCalloutsWithSig(t *testing.T) {
 // For creating the authorized users in operator mode.
 func createAuthServiceUser(t *testing.T, accKp nkeys.KeyPair) (pub, creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1022,7 +1279,7 @@ func createBasicAccountLeaf(t *testing.T, accKp nkeys.KeyPair) (creds string) {
 
 func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
 	uclaim.Name = "default_sentinel"
@@ -1042,7 +1299,7 @@ func createBasicAccountBearer(t *testing.T, accKp nkeys.KeyPair) string {
 
 func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny bool) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, accKp.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1061,9 +1318,75 @@ func createBasicAccount(t *testing.T, name string, accKp nkeys.KeyPair, addDeny 
 	return genCredsFile(t, ujwt, seed)
 }
 
+func TestAuthCalloutOperatorModeInvalidSentinelDoesNotCallout(t *testing.T) {
+	_, spub := createKey(t)
+	sysClaim := jwt.NewAccountClaims(spub)
+	sysJWT, err := sysClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	akp, apub := createKey(t)
+	authUser, authCreds := createAuthServiceUser(t, akp)
+	defer removeFile(t, authCreds)
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.EnableExternalAuthorization(authUser)
+	authJWT, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	sentinel, err := nkeys.CreateUser()
+	require_NoError(t, err)
+	sentinelPub, err := sentinel.PublicKey()
+	require_NoError(t, err)
+	sentinelClaim := jwt.NewUserClaims(sentinelPub)
+	sentinelClaim.Pub.Deny.Add(">")
+	sentinelClaim.Sub.Deny.Add(">")
+	sentinelJWT, err := sentinelClaim.Encode(akp)
+	require_NoError(t, err)
+
+	conf := fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		system_account: %s
+		resolver: MEM
+		resolver_preload: {
+			%s: %s
+			%s: %s
+		}
+	`, ojwt, spub, apub, authJWT, spub, sysJWT)
+
+	var callouts atomic.Uint32
+	at := NewAuthTest(t, conf, func(_ *nats.Msg) {
+		callouts.Add(1)
+	}, nats.UserCredentials(authCreds))
+	defer at.Cleanup()
+
+	globalRequests := make(chan struct{}, 1)
+	sub, err := at.srv.gacc.subscribeInternal(AuthCalloutSubject, func(_ *subscription, _ *client, _ *Account, _, _ string, _ []byte) {
+		globalRequests <- struct{}{}
+	})
+	require_NoError(t, err)
+	defer at.srv.gacc.unsubscribeInternal(sub)
+
+	other, _ := createKey(t)
+	_, err = at.NewClient(
+		nats.UserJWT(
+			func() (string, error) { return sentinelJWT, nil },
+			func(nonce []byte) ([]byte, error) { return other.Sign(nonce) },
+		),
+		nats.UserInfo("victim", "password"),
+		nats.Token("token"),
+	)
+	require_Error(t, err)
+	require_Equal(t, callouts.Load(), uint32(0))
+	select {
+	case <-globalRequests:
+		t.Fatal("Invalid sentinel triggered an auth callout in the global account")
+	case <-time.After(250 * time.Millisecond):
+	}
+}
+
 func createScopedUser(t *testing.T, accKp nkeys.KeyPair, sk nkeys.KeyPair) (creds string) {
 	t.Helper()
-	ukp, _ := nkeys.CreateUser()
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, sk.Algorithm())
 	seed, _ := ukp.Seed()
 	upub, _ := ukp.PublicKey()
 	uclaim := newJWTTestUserClaims()
@@ -1159,10 +1482,11 @@ func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 	const scopedToken = "--Scoped--"
 	const badScopedToken = "--BADScoped--"
 	const defaultToken = "--Default--"
+	const nonceChallengeToken = "--NonceChallenge--"
 
 	dkp, notAllowAccountPub := createKey(t)
 	handler := func(m *nats.Msg) {
-		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
+		user, si, client, opts, _ := decodeAuthRequest(t, m.Data)
 		if opts.Token == secretToken {
 			ujwt := createAuthUser(t, user, "dlc", tpub, "", tkp, 0, nil)
 			m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
@@ -1182,6 +1506,16 @@ func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 			m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
 		} else if opts.Token == defaultToken {
 			ujwt := createAuthUser(t, user, "default", tpub, "", tkp, 0, nil)
+			m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
+		} else if opts.Token == nonceChallengeToken {
+			pub, err := nkeys.FromPublicKey(opts.Nkey)
+			require_NoError(t, err)
+			sig, err := base64.RawURLEncoding.DecodeString(opts.SignedNonce)
+			require_NoError(t, err)
+			// validate the signature of the nonce using the user nkey
+			err = pub.Verify([]byte(client.Nonce), sig)
+			require_NoError(t, err)
+			ujwt := createAuthUser(t, user, "nonced", tpub, "", tkp, 0, nil)
 			m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
 		} else {
 			m.Respond(nil)
@@ -1296,6 +1630,26 @@ func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 	err = json.Unmarshal(resp.Data, &response)
 	ui := response.Data.(*UserInfo)
 	require_Equal(t, "default", ui.UserID)
+	require_NoError(t, err)
+
+	// this provides no sentinel (ie. default sentinel used), allowing to provide a nkey that will be used in the nonce challenge
+	// we make sure that the nkey is not rejected, and the connection should succeed if nonce challenge can be verified.
+	nkUsr, err := nkeys.CreateUser()
+	require_NoError(t, err)
+	nkPub, err := nkUsr.PublicKey()
+	require_NoError(t, err)
+	nc = ac.Connect(nats.Token(nonceChallengeToken), nats.Nkey(nkPub, func(nonce []byte) ([]byte, error) {
+		return nkUsr.Sign(nonce)
+	}))
+	require_NoError(t, err)
+	defer nc.Close()
+
+	resp, err = nc.Request(userDirectInfoSubj, nil, time.Second)
+	require_NoError(t, err)
+	response = ServerAPIResponse{Data: &UserInfo{}}
+	err = json.Unmarshal(resp.Data, &response)
+	ui = response.Data.(*UserInfo)
+	require_Equal(t, "nonced", ui.UserID)
 	require_NoError(t, err)
 
 }
@@ -1425,6 +1779,8 @@ func testAuthCalloutScopedUser(t *testing.T, allowAnyAccount bool) {
 	slices.Sort(userInfo.Permissions.Subscribe.Allow)
 	require_True(t, len(userInfo.Permissions.Subscribe.Allow) == 2)
 	require_Equal(t, "foo.>", userInfo.Permissions.Subscribe.Allow[1])
+	// Limits come from the scoped signing key template.
+	requireClientLimits(t, ac.srv, nc, 512, 10)
 
 	_, err = nc.Subscribe("foo.>", func(msg *nats.Msg) {
 		t.Log("got request on foo.>")
@@ -1531,6 +1887,255 @@ func TestAuthCalloutScopedUserTemplateProxyRequired(t *testing.T) {
 	})
 }
 
+func TestAuthCalloutAllowedConnectionTypes(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		server_name: A
+		websocket { listen: "127.0.0.1:-1", no_tls: true }
+		authorization {
+			timeout: 1s
+			users: [ { user: "auth", password: "pwd" } ]
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				auth_users: [ auth ]
+			}
+		}
+	`
+	tests := []struct {
+		name            string
+		connectionTypes []string
+		ws              bool
+		allowed         bool
+	}{
+		{"allowed", []string{jwt.ConnectionTypeStandard}, false, true},
+		{"not allowed", []string{jwt.ConnectionTypeWebsocket}, false, false},
+		{"allowed websocket", []string{jwt.ConnectionTypeWebsocket}, true, true},
+		{"not allowed websocket", []string{jwt.ConnectionTypeStandard}, true, false},
+		{"allowed lowercase", []string{strings.ToLower(jwt.ConnectionTypeStandard)}, false, true},
+		{"allowed with unknown", []string{jwt.ConnectionTypeStandard, "SomeNewType"}, false, true},
+		{"not allowed with unknown", []string{"SomeNewType"}, false, false},
+	}
+	handler := func(m *nats.Msg) {
+		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
+		var j jwt.UserPermissionLimits
+		j.Subs = jwt.NoLimit
+		j.Payload = jwt.NoLimit
+		for _, test := range tests {
+			if test.name == opts.Username {
+				j.AllowedConnectionTypes = test.connectionTypes
+			}
+		}
+		ujwt := createAuthUser(t, user, _EMPTY_, globalAccountName, "", nil, 10*time.Minute, &j)
+		m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
+	}
+	at := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer at.Cleanup()
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var nc *nats.Conn
+			var err error
+			if test.ws {
+				nc, err = at.WSNewClient(nats.UserInfo(test.name, "pwd"))
+			} else {
+				nc, err = at.NewClient(nats.UserInfo(test.name, "pwd"))
+			}
+			if test.allowed {
+				require_NoError(t, err)
+				nc.Close()
+			} else {
+				require_True(t, errors.Is(err, nats.ErrAuthorization))
+			}
+		})
+	}
+}
+
+func TestAuthCalloutScopedUserTemplateAllowedConnectionTypes(t *testing.T) {
+	_, spub := createKey(t)
+	sysClaim := jwt.NewAccountClaims(spub)
+	sysClaim.Name = "$SYS"
+	sysJwt, err := sysClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// TEST account with a scoped signing key that only allows websocket.
+	_, tpub := createKey(t)
+	accClaim := jwt.NewAccountClaims(tpub)
+	accClaim.Name = "TEST"
+	wsScope, wsKp := newScopedRole(t, "ws", []string{">"}, []string{">"}, false)
+	wsScope.Template.AllowedConnectionTypes.Add(jwt.ConnectionTypeWebsocket)
+	accClaim.SigningKeys.AddScopedSigner(wsScope)
+	okScope, okKp := newScopedRole(t, "ok", []string{">"}, []string{">"}, false)
+	accClaim.SigningKeys.AddScopedSigner(okScope)
+	accJwt, err := accClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// AUTH service account.
+	akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+	apub, err := akp.PublicKey()
+	require_NoError(t, err)
+
+	upub, creds := createAuthServiceUser(t, akp)
+	defer removeFile(t, creds)
+
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.Name = "AUTH"
+	authClaim.EnableExternalAuthorization(upub)
+	authClaim.Authorization.AllowedAccounts.Add(tpub)
+	sentinelScope, sentinelKp := newScopedRole(t, "sentinel", nil, nil, false)
+	sentinelScope.Template.Sub.Deny.Add(">")
+	sentinelScope.Template.Pub.Deny.Add(">")
+	authClaim.SigningKeys.AddScopedSigner(sentinelScope)
+	authJwt, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	sentinelCreds := createScopedUser(t, akp, sentinelKp)
+	defer removeFile(t, sentinelCreds)
+
+	conf := fmt.Sprintf(`
+        listen: 127.0.0.1:-1
+        operator: %s
+        system_account: %s
+        resolver: MEM
+        resolver_preload: {
+            %s: %s
+            %s: %s
+            %s: %s
+        }
+    `, ojwt, spub, apub, authJwt, tpub, accJwt, spub, sysJwt)
+
+	handler := func(m *nats.Msg) {
+		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
+		var skp nkeys.KeyPair
+		switch opts.Token {
+		case "ws":
+			skp = wsKp
+		case "ok":
+			skp = okKp
+		default:
+			m.Respond(nil)
+			return
+		}
+		// The user JWT itself has no constraints, only the scoped template does.
+		ujwt := createAuthUser(t, user, _EMPTY_, tpub, tpub, skp, 0, &jwt.UserPermissionLimits{})
+		m.Respond(serviceResponse(t, user, si.ID, ujwt, _EMPTY_, 0))
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserCredentials(creds))
+	defer ac.Cleanup()
+
+	nc := ac.Connect(nats.UserCredentials(sentinelCreds), nats.Token("ok"))
+	nc.Close()
+
+	// Only allowed to connect over websocket.
+	_, err = ac.NewClient(nats.UserCredentials(sentinelCreds), nats.Token("ws"))
+	require_True(t, errors.Is(err, nats.ErrAuthorization))
+}
+
+func TestAuthCalloutSrc(t *testing.T) {
+	_, spub := createKey(t)
+	sysClaim := jwt.NewAccountClaims(spub)
+	sysClaim.Name = "$SYS"
+	sysJwt, err := sysClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// TEST account with a plain signing key, and scoped signing keys with and without src.
+	_, tpub := createKey(t)
+	accClaim := jwt.NewAccountClaims(tpub)
+	accClaim.Name = "TEST"
+	skKp, skPub := createKey(t)
+	accClaim.SigningKeys.Add(skPub)
+	srcScope, srcKp := newScopedRole(t, "src", []string{">"}, []string{">"}, false)
+	srcScope.Template.Src.Set("10.0.0.0/8")
+	accClaim.SigningKeys.AddScopedSigner(srcScope)
+	okScope, okKp := newScopedRole(t, "ok", []string{">"}, []string{">"}, false)
+	accClaim.SigningKeys.AddScopedSigner(okScope)
+	accJwt, err := accClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// AUTH service account.
+	akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+	apub, err := akp.PublicKey()
+	require_NoError(t, err)
+
+	upub, creds := createAuthServiceUser(t, akp)
+	defer removeFile(t, creds)
+
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.Name = "AUTH"
+	authClaim.EnableExternalAuthorization(upub)
+	authClaim.Authorization.AllowedAccounts.Add(tpub)
+	sentinelScope, sentinelKp := newScopedRole(t, "sentinel", nil, nil, false)
+	sentinelScope.Template.Sub.Deny.Add(">")
+	sentinelScope.Template.Pub.Deny.Add(">")
+	authClaim.SigningKeys.AddScopedSigner(sentinelScope)
+	authJwt, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	sentinelCreds := createScopedUser(t, akp, sentinelKp)
+	defer removeFile(t, sentinelCreds)
+
+	conf := fmt.Sprintf(`
+        listen: 127.0.0.1:-1
+        operator: %s
+        system_account: %s
+        resolver: MEM
+        resolver_preload: {
+            %s: %s
+            %s: %s
+            %s: %s
+        }
+    `, ojwt, spub, apub, authJwt, tpub, accJwt, spub, sysJwt)
+
+	tests := []struct {
+		name    string
+		skp     nkeys.KeyPair
+		src     string
+		allowed bool
+	}{
+		{"allowed", skKp, "127.0.0.0/8", true},
+		{"not allowed", skKp, "10.0.0.0/8", false},
+		{"allowed with other", skKp, "10.0.0.0/8,127.0.0.1/32", true},
+		{"scoped allowed", okKp, _EMPTY_, true},
+		{"scoped not allowed", srcKp, _EMPTY_, false},
+	}
+	handler := func(m *nats.Msg) {
+		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
+		for _, test := range tests {
+			if test.name != opts.Token {
+				continue
+			}
+			// Scoped users must have no limits of their own, the template sets src.
+			var j jwt.UserPermissionLimits
+			if test.src != _EMPTY_ {
+				j.Subs = jwt.NoLimit
+				j.Payload = jwt.NoLimit
+				j.Src.Set(test.src)
+			}
+			ujwt := createAuthUser(t, user, _EMPTY_, tpub, tpub, test.skp, 0, &j)
+			m.Respond(serviceResponse(t, user, si.ID, ujwt, _EMPTY_, 0))
+			return
+		}
+		m.Respond(nil)
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserCredentials(creds))
+	defer ac.Cleanup()
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			nc, err := ac.NewClient(nats.UserCredentials(sentinelCreds), nats.Token(test.name))
+			if test.allowed {
+				require_NoError(t, err)
+				nc.Close()
+			} else {
+				require_True(t, errors.Is(err, nats.ErrAuthorization))
+			}
+		})
+	}
+}
+
 func TestAuthCalloutScopedUserAssignedAccount(t *testing.T) {
 	testAuthCalloutScopedUser(t, false)
 }
@@ -1543,6 +2148,38 @@ const (
 	curveSeed   = "SXAAXMRAEP6JWWHNB6IKFL554IE6LZVT6EY5MBRICPILTLOPHAG73I3YX4"
 	curvePublic = "XAB3NANV3M6N7AHSQP2U5FRWKKUT7EG2ZXXABV4XVXYQRJGM4S2CZGHT"
 )
+
+func TestAuthCalloutEncryptionUnavailable(t *testing.T) {
+	for _, operator := range []bool{false, true} {
+		t.Run(fmt.Sprintf("operator=%t", operator), func(t *testing.T) {
+			s, err := NewServer(DefaultOptions())
+			require_NoError(t, err)
+			// Match the server identity created in FIPS mode.
+			s.xkp, s.info.XKey = nil, _EMPTY_
+			acc := NewAccount("AUTH")
+			opts := &Options{}
+			if operator {
+				s.trustedKeys = []string{ojwt}
+				s.operatorMode.Store(true)
+				acc.extAuth = &jwt.ExternalAuthorization{XKey: curvePublic}
+			} else {
+				opts.AuthCallout = &AuthCallout{XKey: curvePublic}
+			}
+			l := &captureWarnLogger{warn: make(chan string, 10)}
+			s.SetLogger(l, false, false)
+			c := &client{acc: acc}
+			ok, reason := s.processClientOrLeafCallout(c, opts, false, false, _EMPTY_)
+			require_False(t, ok)
+			require_Contains(t, reason, "auth callout not available")
+			select {
+			case warning := <-l.warn:
+				require_Equal(t, warning, reason)
+			case <-time.After(time.Second):
+				t.Fatal("Expected a warning for unavailable callout encryption")
+			}
+		})
+	}
+}
 
 func TestAuthCalloutServerConfigEncryption(t *testing.T) {
 	tmpl := `
@@ -1605,6 +2242,76 @@ func TestAuthCalloutServerConfigEncryption(t *testing.T) {
 	// Authorization services can optionally encrypt the responses using the server's public xkey.
 	nc = ac.Connect(nats.UserInfo("dlc", "xxx"))
 	defer nc.Close()
+}
+
+func TestAuthCalloutOperatorModeStampedTrustedKeys(t *testing.T) {
+	// Operator mode through trusted keys stamped in the binary, instead of an operator in the config.
+	opub, err := oKp.PublicKey()
+	require_NoError(t, err)
+	trustedKeys = opub
+	defer func() { trustedKeys = _EMPTY_ }()
+
+	_, spub := createKey(t)
+	sysClaim := jwt.NewAccountClaims(spub)
+	sysClaim.Name = "$SYS"
+	sysJwt, err := sysClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// AUTH callout service account with a signing key.
+	akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+	apub, err := akp.PublicKey()
+	require_NoError(t, err)
+	skKp, skPub := createKey(t)
+
+	upub, creds := createAuthServiceUser(t, akp)
+	defer removeFile(t, creds)
+
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.Name = "AUTH"
+	authClaim.SigningKeys.Add(skPub)
+	authClaim.EnableExternalAuthorization(upub)
+	authJwt, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	conf := fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		system_account: %s
+		resolver: MEM
+		resolver_preload: {
+			%s: %s
+			%s: %s
+		}
+	`, spub, apub, authJwt, spub, sysJwt)
+
+	const signingKeyToken = "--SK--"
+
+	handler := func(m *nats.Msg) {
+		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
+		signer := akp
+		var issuerAccount string
+		if opts.Token == signingKeyToken {
+			signer, issuerAccount = skKp, apub
+		}
+		cr := jwt.NewAuthorizationResponseClaims(user)
+		cr.Audience = si.ID
+		cr.Jwt = createAuthUser(t, user, "user", apub, issuerAccount, signer, 0, nil)
+		cr.IssuerAccount = issuerAccount
+		token, err := cr.Encode(signer)
+		require_NoError(t, err)
+		m.Respond([]byte(token))
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserCredentials(creds))
+	defer ac.Cleanup()
+	require_Len(t, len(ac.srv.getOpts().TrustedKeys), 0)
+
+	ucreds := createBasicAccountUser(t, akp)
+	defer removeFile(t, ucreds)
+
+	// Responses signed by the account or its signing key are accepted, as in operator mode.
+	ac.Connect(nats.UserCredentials(ucreds)).Close()
+	ac.Connect(nats.UserCredentials(ucreds), nats.Token(signingKeyToken)).Close()
 }
 
 func TestAuthCalloutOperatorModeEncryption(t *testing.T) {
@@ -1828,6 +2535,326 @@ func TestAuthCalloutAuthUserFailDoesNotInvokeCallout(t *testing.T) {
 	}
 }
 
+func TestAuthCalloutSingleAuthUser(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		server_name: A
+		authorization {
+			user: "auth"
+			password: "pwd"
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				auth_users: [ auth ]
+			}
+		}
+	`
+	callouts := uint32(0)
+	handler := func(m *nats.Msg) {
+		atomic.AddUint32(&callouts, 1)
+		// Nil response signals no authentication.
+		m.Respond(nil)
+	}
+
+	// The auth user must not be sent to the callout, otherwise it can't connect.
+	ac := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer ac.Cleanup()
+	require_Equal(t, atomic.LoadUint32(&callouts), 0)
+
+	// The auth user with a wrong password is rejected without the callout.
+	ac.RequireConnectError(nats.UserInfo("auth", "zzz"))
+	require_Equal(t, atomic.LoadUint32(&callouts), 0)
+
+	// Any other user goes through the callout.
+	ac.RequireConnectError(nats.UserInfo("other", "pwd"))
+	require_Equal(t, atomic.LoadUint32(&callouts), 1)
+}
+
+func TestAuthCalloutWebsocketOverrideAuthUser(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		server_name: A
+		authorization {
+			user: "other"
+			password: "pwd"
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				auth_users: [ auth ]
+			}
+		}
+		websocket {
+			listen: "127.0.0.1:-1"
+			no_tls: true
+			authorization {
+				username: "auth"
+				password: "pwd"
+			}
+		}
+	`
+	callouts := uint32(0)
+	handler := func(m *nats.Msg) {
+		atomic.AddUint32(&callouts, 1)
+		// Nil response signals no authentication.
+		m.Respond(nil)
+	}
+
+	ac := &authTest{t: t}
+	ac.conf = createConfFile(t, []byte(conf))
+	ac.srv, _ = RunServerWithConfig(ac.conf)
+	defer ac.Cleanup()
+
+	// The websocket auth user must not be sent to the callout, otherwise it can't connect.
+	ac.authClient = ac.WSConnect(nats.UserInfo("auth", "pwd"))
+	_, err := ac.authClient.Subscribe(AuthCalloutSubject, handler)
+	require_NoError(t, err)
+	require_NoError(t, ac.authClient.Flush())
+	require_Equal(t, atomic.LoadUint32(&callouts), 0)
+
+	// The websocket auth user's credentials on the regular listener go through the callout.
+	ac.RequireConnectError(nats.UserInfo("auth", "pwd"))
+	require_Equal(t, atomic.LoadUint32(&callouts), 1)
+}
+
+func TestAuthCalloutAuthUserNkeyInjectionDoesNotSkipCallout(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		server_name: A
+		authorization {
+			users: [
+				{ user: "auth", password: "pwd" }
+				{ user: "ordinary", password: "valid_pass" }
+			]
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				auth_users: [ auth ]
+			}
+		}
+	`
+	callouts := uint32(0)
+	handler := func(m *nats.Msg) {
+		atomic.AddUint32(&callouts, 1)
+		// Nil response signals no authentication.
+		m.Respond(nil)
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer ac.Cleanup()
+
+	// Raw TCP connection since the client library refuses an nkey without a server nonce.
+	c, err := net.Dial("tcp", ac.srv.Addr().String())
+	require_NoError(t, err)
+	defer c.Close()
+
+	br := bufio.NewReader(c)
+	_, err = br.ReadString('\n')
+	require_NoError(t, err)
+
+	// Inject an auth user as nkey in the CONNECT options, this must not skip the callout.
+	_, err = c.Write([]byte("CONNECT {\"verbose\":false,\"user\":\"ordinary\",\"pass\":\"valid_pass\",\"nkey\":\"auth\"}\r\nPING\r\n"))
+	require_NoError(t, err)
+
+	require_NoError(t, c.SetReadDeadline(time.Now().Add(2*time.Second)))
+	line, err := br.ReadString('\n')
+	require_NoError(t, err)
+	require_False(t, strings.HasPrefix(line, "PONG"))
+	require_Contains(t, line, "Authorization Violation")
+
+	if atomic.LoadUint32(&callouts) != 1 {
+		t.Fatalf("Expected callout to be called")
+	}
+}
+
+func TestAuthCalloutOperatorModeAuthUserFailDoesNotInvokeCallout(t *testing.T) {
+	_, spub := createKey(t)
+	sysClaim := jwt.NewAccountClaims(spub)
+	sysClaim.Name = "$SYS"
+	sysJwt, err := sysClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// AUTH service account.
+	akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+	apub, err := akp.PublicKey()
+	require_NoError(t, err)
+
+	// The authorized user for the service.
+	upub, creds := createAuthServiceUser(t, akp)
+	defer removeFile(t, creds)
+
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.Name = "AUTH"
+	authClaim.EnableExternalAuthorization(upub)
+	authJwt, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	conf := fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		system_account: %s
+		resolver: MEM
+		resolver_preload: {
+			%s: %s
+			%s: %s
+		}
+	`, ojwt, spub, apub, authJwt, spub, sysJwt)
+
+	callouts := uint32(0)
+	handler := func(m *nats.Msg) {
+		atomic.AddUint32(&callouts, 1)
+		// Nil response signals no authentication.
+		m.Respond(nil)
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserCredentials(creds))
+	defer ac.Cleanup()
+
+	contents, err := os.ReadFile(creds)
+	require_NoError(t, err)
+	ujwt, err := jwt.ParseDecoratedJWT(contents)
+	require_NoError(t, err)
+
+	// Raw TCP connection since the client library always signs the nonce.
+	c, err := net.Dial("tcp", ac.srv.Addr().String())
+	require_NoError(t, err)
+	defer c.Close()
+
+	br := bufio.NewReader(c)
+	_, err = br.ReadString('\n')
+	require_NoError(t, err)
+
+	// The auth service user's JWT without a valid nonce signature must be rejected without the callout.
+	_, err = fmt.Fprintf(c, "CONNECT {\"verbose\":false,\"jwt\":%q}\r\nPING\r\n", ujwt)
+	require_NoError(t, err)
+
+	// Must be rejected immediately, not after waiting for the callout to time out.
+	require_NoError(t, c.SetReadDeadline(time.Now().Add(time.Second)))
+	line, err := br.ReadString('\n')
+	require_NoError(t, err)
+	require_Contains(t, line, "Authorization Violation")
+
+	if atomic.LoadUint32(&callouts) != 0 {
+		t.Fatalf("Expected callout to not be called")
+	}
+}
+
+func TestAuthCalloutOperatorModeAuthUserNkeyInjectionDoesNotSkipCallout(t *testing.T) {
+	_, spub := createKey(t)
+	sysClaim := jwt.NewAccountClaims(spub)
+	sysClaim.Name = "$SYS"
+	sysJwt, err := sysClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// AUTH service account.
+	akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+	apub, err := akp.PublicKey()
+	require_NoError(t, err)
+
+	// The authorized user for the service.
+	upub, creds := createAuthServiceUser(t, akp)
+	defer removeFile(t, creds)
+
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.Name = "AUTH"
+	authClaim.EnableExternalAuthorization(upub)
+	authJwt, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	conf := fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		system_account: %s
+		resolver: MEM
+		resolver_preload: {
+			%s: %s
+			%s: %s
+		}
+	`, ojwt, spub, apub, authJwt, spub, sysJwt)
+
+	callouts := uint32(0)
+	handler := func(m *nats.Msg) {
+		atomic.AddUint32(&callouts, 1)
+		// Nil response signals no authentication.
+		m.Respond(nil)
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserCredentials(creds))
+	defer ac.Cleanup()
+
+	// An ordinary user in the AUTH account, which must go through the callout.
+	ukp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, akp.Algorithm())
+	upubOrdinary, _ := ukp.PublicKey()
+	uclaim := newJWTTestUserClaims()
+	uclaim.Name = "ordinary"
+	uclaim.Subject = upubOrdinary
+	ujwt, err := uclaim.Encode(akp)
+	require_NoError(t, err)
+
+	// Raw TCP connection since the client library doesn't allow sending both a JWT and an nkey.
+	c, err := net.Dial("tcp", ac.srv.Addr().String())
+	require_NoError(t, err)
+	defer c.Close()
+
+	br := bufio.NewReader(c)
+	l, err := br.ReadString('\n')
+	require_NoError(t, err)
+	var info Info
+	require_NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(strings.TrimSpace(l), "INFO ")), &info))
+	sig, err := ukp.Sign([]byte(info.Nonce))
+	require_NoError(t, err)
+
+	// Inject the auth service user as nkey in the CONNECT options, this must not skip the callout.
+	cs := fmt.Sprintf("CONNECT {\"verbose\":false,\"jwt\":%q,\"sig\":%q,\"nkey\":%q}\r\nPING\r\n",
+		ujwt, base64.RawURLEncoding.EncodeToString(sig), upub)
+	_, err = c.Write([]byte(cs))
+	require_NoError(t, err)
+
+	require_NoError(t, c.SetReadDeadline(time.Now().Add(2*time.Second)))
+	line, err := br.ReadString('\n')
+	require_NoError(t, err)
+	require_False(t, strings.HasPrefix(line, "PONG"))
+	require_Contains(t, line, "Authorization Violation")
+
+	if atomic.LoadUint32(&callouts) != 1 {
+		t.Fatalf("Expected callout to be called")
+	}
+}
+
+func TestAuthCalloutEmptyAuthUserDoesNotSkipCallout(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		server_name: A
+		authorization {
+			user: "auth"
+			password: "pwd"
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				auth_users: [ auth, "" ]
+			}
+		}
+		websocket {
+			listen: "127.0.0.1:-1"
+			no_tls: true
+			authorization {
+				token: "secret"
+			}
+		}
+	`
+	callouts := uint32(0)
+	handler := func(m *nats.Msg) {
+		atomic.AddUint32(&callouts, 1)
+		// Nil response signals no authentication.
+		m.Respond(nil)
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer ac.Cleanup()
+
+	// A token has no user, which must not match an empty auth user and skip the callout.
+	_, err := ac.WSNewClient(nats.Token("secret"))
+	require_Error(t, err)
+	require_Equal(t, atomic.LoadUint32(&callouts), 1)
+}
+
 func TestAuthCalloutAuthErrEvents(t *testing.T) {
 	conf := `
 		listen: "127.0.0.1:-1"
@@ -2029,6 +3056,101 @@ func TestAuthCalloutConnectEvents(t *testing.T) {
 	checkConnectEvents("rip", "xxx", "BAR")
 }
 
+// https://github.com/nats-io/nats-server/issues/7917
+func TestAuthCalloutUserTagsAndName(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		server_name: A
+		accounts {
+			AUTH { users [ {user: "auth", password: "pwd"} ] }
+			FOO {}
+			$SYS { users = [ { user: "admin", pass: "s3cr3t!" } ] }
+		}
+		authorization {
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				account: AUTH
+				auth_users: [ auth, admin ]
+			}
+		}
+	`
+
+	akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+
+	handler := func(m *nats.Msg) {
+		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
+		uc := jwt.NewUserClaims(user)
+		uc.Audience = "FOO"
+		switch {
+		case opts.Username == "dlc" && opts.Password == "zzz":
+			uc.Name = "Derek"
+			uc.Tags.Add("role:admin", "region:us-east")
+		case opts.Username == "rip" && opts.Password == "xxx":
+			// No name or tags.
+		default:
+			m.Respond(serviceResponse(t, user, si.ID, "", "BAD CREDS", 0))
+			return
+		}
+		ujwt, err := uc.Encode(akp)
+		require_NoError(t, err)
+		m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer ac.Cleanup()
+
+	snc := ac.Connect(nats.UserInfo("admin", "s3cr3t!"))
+	defer snc.Close()
+
+	// Only watch FOO, so the admin's own (async) connect event can't be picked up.
+	csub, err := snc.SubscribeSync(fmt.Sprintf(connectEventSubj, "FOO"))
+	require_NoError(t, err)
+	dsub, err := snc.SubscribeSync(fmt.Sprintf(disconnectEventSubj, "FOO"))
+	require_NoError(t, err)
+	require_NoError(t, snc.Flush())
+
+	checkTags := func(got jwt.TagList, want []string) {
+		t.Helper()
+		require_Len(t, len(got), len(want))
+		for _, tag := range want {
+			require_True(t, got.Contains(tag))
+		}
+	}
+
+	check := func(user, pass, nameTag string, tags []string) {
+		t.Helper()
+		nc := ac.Connect(nats.UserInfo(user, pass))
+
+		m, err := csub.NextMsg(time.Second)
+		require_NoError(t, err)
+		var cm ConnectEventMsg
+		require_NoError(t, json.Unmarshal(m.Data, &cm))
+		require_Equal(t, cm.Client.Account, "FOO")
+		checkTags(cm.Client.Tags, tags)
+
+		cid, err := nc.GetClientID()
+		require_NoError(t, err)
+		c := ac.srv.getClient(cid)
+		require_NotNil(t, c)
+		ci := c.getClientInfo(true)
+		require_Equal(t, ci.NameTag, nameTag)
+		checkTags(ci.Tags, tags)
+
+		nc.Close()
+
+		m, err = dsub.NextMsg(time.Second)
+		require_NoError(t, err)
+		var dm DisconnectEventMsg
+		require_NoError(t, json.Unmarshal(m.Data, &dm))
+		require_Equal(t, dm.Client.Account, "FOO")
+		checkTags(dm.Client.Tags, tags)
+	}
+
+	check("dlc", "zzz", "Derek", []string{"role:admin", "region:us-east"})
+	check("rip", "xxx", _EMPTY_, nil)
+}
+
 func TestAuthCalloutBadServer(t *testing.T) {
 	conf := `
 		listen: "127.0.0.1:-1"
@@ -2099,7 +3221,7 @@ func TestAuthCalloutBadUser(t *testing.T) {
 
 	handler := func(m *nats.Msg) {
 		_, si, _, _, _ := decodeAuthRequest(t, m.Data)
-		kp, err := nkeys.CreateUser()
+		kp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
 		require_NoError(t, err)
 		upk, err := kp.PublicKey()
 		require_NoError(t, err)
@@ -2603,7 +3725,7 @@ func TestOperatorModeUserRevocation(t *testing.T) {
 		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
 		if opts.Token == token {
 			// must have no limits set
-			ujwt := createAuthUser(t, user, "user", tpub, tpub, tkp, 0, &jwt.UserPermissionLimits{})
+			ujwt := createAuthUser(t, user, "user", tpub, tpub, tkp, 0, &jwt.NewUserClaims(user).UserPermissionLimits)
 			users[opts.Name] = ujwt
 			m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
 		} else {
@@ -3142,6 +4264,179 @@ func TestAuthCalloutOperatorModeMismatchedCalloutCreds(t *testing.T) {
 	require_True(t, s.Running())
 }
 
+func TestAuthCalloutOperatorModeResponseIssuerAccountRequiresKnownSigner(t *testing.T) {
+	_, spub := createKey(t)
+	sysClaim := jwt.NewAccountClaims(spub)
+	sysClaim.Name = "$SYS"
+	sysJwt, err := sysClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	// AUTH callout service account with a signing key.
+	akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+	apub, err := akp.PublicKey()
+	require_NoError(t, err)
+	skKp, skPub := createKey(t)
+
+	upub, creds := createAuthServiceUser(t, akp)
+	defer removeFile(t, creds)
+
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.Name = "AUTH"
+	authClaim.SigningKeys.Add(skPub)
+	authClaim.EnableExternalAuthorization(upub)
+	authJwt, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	conf := fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		system_account: %s
+		resolver: MEM
+		resolver_preload: {
+			%s: %s
+			%s: %s
+		}
+	`, ojwt, spub, apub, authJwt, spub, sysJwt)
+
+	const (
+		accountToken                   = "--ACCOUNT--"
+		signingKeyToken                = "--SK--"
+		signingKeyNoIssuerAccountToken = "--SK-NO-ISSUER-ACCOUNT--"
+		forgedToken                    = "--FORGED--"
+		forgedNoIssuerAccountToken     = "--FORGED-NO-ISSUER-ACCOUNT--"
+		wrongAccountToken              = "--WRONG-ACCOUNT--"
+	)
+
+	// A key that is neither the AUTH account nor one of its signing keys.
+	forgedKp, _ := createKey(t)
+	// An account that is not the AUTH account.
+	_, otherPub := createKey(t)
+
+	handler := func(m *nats.Msg) {
+		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
+		ujwt := createAuthUser(t, user, "user", apub, "", akp, 0, nil)
+		cr := jwt.NewAuthorizationResponseClaims(user)
+		cr.Audience = si.ID
+		cr.Jwt = ujwt
+		signer := akp
+		switch opts.Token {
+		case signingKeyToken:
+			cr.IssuerAccount = apub
+			signer = skKp
+		case signingKeyNoIssuerAccountToken:
+			// Services built before PQ support sign with a signing key without setting the issuer account.
+			signer = skKp
+		case forgedToken:
+			// Asserts the AUTH account as issuer but is signed by an unknown key.
+			cr.IssuerAccount = apub
+			signer = forgedKp
+		case forgedNoIssuerAccountToken:
+			signer = forgedKp
+		case wrongAccountToken:
+			// Signed by the AUTH account but asserts another account as issuer.
+			cr.IssuerAccount = otherPub
+		}
+		token, err := cr.Encode(signer)
+		require_NoError(t, err)
+		m.Respond([]byte(token))
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserCredentials(creds))
+	defer ac.Cleanup()
+
+	ucreds := createBasicAccountUser(t, akp)
+	defer removeFile(t, ucreds)
+
+	// Responses signed by the account or its signing key are accepted, with or without the issuer account.
+	ac.Connect(nats.UserCredentials(ucreds), nats.Token(accountToken)).Close()
+	ac.Connect(nats.UserCredentials(ucreds), nats.Token(signingKeyToken)).Close()
+	ac.Connect(nats.UserCredentials(ucreds), nats.Token(signingKeyNoIssuerAccountToken)).Close()
+
+	l := &captureWarnLogger{warn: make(chan string, 10)}
+	ac.srv.SetLogger(l, false, false)
+
+	for _, test := range []struct {
+		token, warn string
+	}{
+		// A response signed by an unknown key must be rejected, even if it asserts the AUTH account.
+		{forgedToken, "signing key is unknown"},
+		{forgedNoIssuerAccountToken, "signing key is unknown"},
+		// A response asserting another account as issuer must be rejected.
+		{wrongAccountToken, fmt.Sprintf("issuer account %q is not the callout account", otherPub)},
+	} {
+		ac.RequireConnectError(nats.UserCredentials(ucreds), nats.Token(test.token))
+		select {
+		case w := <-l.warn:
+			require_Contains(t, w, test.warn)
+		case <-time.After(time.Second):
+			t.Fatalf("Expected a warning for %q", test.token)
+		}
+	}
+}
+
+func TestAuthCalloutResponseRequiresConfiguredIssuer(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		server_name: A
+		authorization {
+			users: [ { user: "auth", password: "pwd" } ]
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				auth_users: [ auth ]
+			}
+		}
+	`
+
+	const (
+		issuerToken      = "--ISSUER--"
+		forgedToken      = "--FORGED--"
+		forgedErrorToken = "--FORGED-ERROR--"
+	)
+
+	// A key that is not the configured issuer.
+	forgedKp, _ := createKey(t)
+
+	handler := func(m *nats.Msg) {
+		user, si, _, opts, _ := decodeAuthRequest(t, m.Data)
+		if opts.Token == issuerToken {
+			ujwt := createAuthUser(t, user, _EMPTY_, globalAccountName, "", nil, 0, nil)
+			m.Respond(serviceResponse(t, user, si.ID, ujwt, "", 0))
+			return
+		}
+		cr := jwt.NewAuthorizationResponseClaims(user)
+		cr.Audience = si.ID
+		if opts.Token == forgedErrorToken {
+			cr.Error = "denied"
+		} else {
+			cr.Jwt = createAuthUser(t, user, _EMPTY_, globalAccountName, "", nil, 0, nil)
+		}
+		token, err := cr.Encode(forgedKp)
+		require_NoError(t, err)
+		m.Respond([]byte(token))
+	}
+
+	ac := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer ac.Cleanup()
+
+	l := &captureWarnLogger{warn: make(chan string, 10)}
+	ac.srv.SetLogger(l, false, false)
+
+	// A response signed by the configured issuer is accepted.
+	ac.Connect(nats.Token(issuerToken)).Close()
+
+	// A response signed by another key must be rejected, also before processing an error.
+	for _, token := range []string{forgedToken, forgedErrorToken} {
+		ac.RequireConnectError(nats.Token(token))
+		select {
+		case w := <-l.warn:
+			require_Contains(t, w, "signing key is unknown")
+		case <-time.After(time.Second):
+			t.Fatalf("Expected a warning for %q", token)
+		}
+	}
+}
+
 func TestAuthCalloutLeafNodeOperatorModeMismatchedCreds(t *testing.T) {
 	_, spub := createKey(t)
 	sysClaim := jwt.NewAccountClaims(spub)
@@ -3227,7 +4522,7 @@ func TestAuthCalloutLeafNodeOperatorModeMismatchedCreds(t *testing.T) {
 	ukp1, _ := nkeys.CreateUser()
 	seed1, _ := ukp1.Seed()
 
-	ukp2, _ := nkeys.CreateUser()
+	ukp2, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, ckp.Algorithm())
 	upub2, _ := ukp2.PublicKey()
 
 	// Create JWT for user2 but pair with seed from user1.
@@ -3583,4 +4878,1575 @@ func TestAuthCalloutOperatorModeRejectionNotReportedAsAccountLimit(t *testing.T)
 	if !sawAuthErr {
 		t.Fatalf("expected an authentication error in the server log, got %q", errs)
 	}
+}
+
+// Requires that a callout user can't see or answer auth callout requests and replies.
+func requireAuthCalloutSubjectsDenied(t *testing.T, s *Server, nc *nats.Conn) {
+	t.Helper()
+	cid, err := nc.GetClientID()
+	require_NoError(t, err)
+	c := s.getClient(cid)
+	require_NotNil(t, c)
+	for _, subject := range []string{AuthCalloutSubject, "$SYS._INBOX.abc.def"} {
+		c.mu.Lock()
+		canPub, canSub := c.pubAllowed(subject), c.canSubscribe(subject)
+		c.mu.Unlock()
+		require_False(t, canPub)
+		require_False(t, canSub)
+	}
+}
+
+func TestAuthCalloutUserDeniedAuthCalloutSubjects(t *testing.T) {
+	// A wildcard subscription must not receive requests or replies while another user logs in.
+	requireNoAuthCalloutMsgs := func(t *testing.T, nc *nats.Conn, login func()) {
+		t.Helper()
+		sub, err := nc.SubscribeSync(">")
+		require_NoError(t, err)
+		require_NoError(t, nc.Flush())
+		login()
+		for {
+			msg, err := sub.NextMsg(250 * time.Millisecond)
+			if err != nil {
+				return
+			}
+			if msg.Subject == AuthCalloutSubject || strings.HasPrefix(msg.Subject, "$SYS._INBOX.") {
+				t.Fatalf("Callout user received an auth request or reply on %q", msg.Subject)
+			}
+		}
+	}
+
+	t.Run("auth account", func(t *testing.T) {
+		conf := `
+			listen: "127.0.0.1:-1"
+			authorization {
+				timeout: 1s
+				users: [ { user: "auth", password: "pwd" } ]
+				auth_callout {
+					issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+					auth_users: [ auth ]
+				}
+			}
+		`
+		handler := func(m *nats.Msg) {
+			user, si, _, _, _ := decodeAuthRequest(t, m.Data)
+			// No permissions, so the user is allowed everything in the auth account.
+			ujwt := createAuthUser(t, user, _EMPTY_, globalAccountName, _EMPTY_, nil, 10*time.Minute, nil)
+			m.Respond(serviceResponse(t, user, si.ID, ujwt, _EMPTY_, 0))
+		}
+		at := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+		defer at.Cleanup()
+
+		nc := at.Connect(nats.UserInfo("user", "pwd"))
+		requireAuthCalloutSubjectsDenied(t, at.srv, nc)
+		requireNoAuthCalloutMsgs(t, nc, func() { at.Connect(nats.UserInfo("other", "pwd")).Close() })
+	})
+
+	// Placed by the auth callout of A into B, which has its own auth callout.
+	t.Run("other auth account", func(t *testing.T) {
+		_, spub := createKey(t)
+		sysJwt, err := jwt.NewAccountClaims(spub).Encode(oKp)
+		require_NoError(t, err)
+
+		bkp, bpub := createKey(t)
+		bSvcPub, bSvcCreds := createAuthServiceUser(t, bkp)
+		defer removeFile(t, bSvcCreds)
+		bClaim := jwt.NewAccountClaims(bpub)
+		bClaim.EnableExternalAuthorization(bSvcPub)
+		bClaim.Authorization.AllowedAccounts.Add(bpub)
+		bJwt, err := bClaim.Encode(oKp)
+		require_NoError(t, err)
+
+		akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+		require_NoError(t, err)
+		apub, err := akp.PublicKey()
+		require_NoError(t, err)
+		aSvcPub, aSvcCreds := createAuthServiceUser(t, akp)
+		defer removeFile(t, aSvcCreds)
+		aClaim := jwt.NewAccountClaims(apub)
+		aClaim.EnableExternalAuthorization(aSvcPub)
+		aClaim.Authorization.AllowedAccounts.Add(bpub)
+		aJwt, err := aClaim.Encode(oKp)
+		require_NoError(t, err)
+
+		conf := fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			operator: %s
+			system_account: %s
+			resolver: MEM
+			resolver_preload: { %s: %s, %s: %s, %s: %s }
+		`, ojwt, spub, apub, aJwt, bpub, bJwt, spub, sysJwt)
+
+		// Responses are signed by the account of the service, both place users into B.
+		respond := func(m *nats.Msg, kp nkeys.KeyPair) {
+			user, si, _, _, _ := decodeAuthRequest(t, m.Data)
+			cr := jwt.NewAuthorizationResponseClaims(user)
+			cr.Audience = si.ID
+			cr.Jwt = createAuthUser(t, user, _EMPTY_, bpub, _EMPTY_, bkp, 10*time.Minute, nil)
+			token, err := cr.Encode(kp)
+			require_NoError(t, err)
+			m.Respond([]byte(token))
+		}
+		at := NewAuthTest(t, conf, func(m *nats.Msg) { respond(m, akp) }, nats.UserCredentials(aSvcCreds))
+		defer at.Cleanup()
+		bSvc := at.ConnectCallout(nats.UserCredentials(bSvcCreds))
+		natsSub(t, bSvc, AuthCalloutSubject, func(m *nats.Msg) { respond(m, bkp) })
+		natsFlush(t, bSvc)
+
+		aCreds := createBasicAccountUser(t, akp)
+		defer removeFile(t, aCreds)
+		nc := at.Connect(nats.UserCredentials(aCreds))
+		cid, err := nc.GetClientID()
+		require_NoError(t, err)
+		require_Equal(t, at.srv.getClient(cid).Account().Name, bpub)
+		requireAuthCalloutSubjectsDenied(t, at.srv, nc)
+
+		// A user of B triggers the auth callout of B.
+		bCreds := createBasicAccountUser(t, bkp)
+		defer removeFile(t, bCreds)
+		requireNoAuthCalloutMsgs(t, nc, func() { at.Connect(nats.UserCredentials(bCreds)).Close() })
+	})
+}
+
+func TestAuthCalloutEmptyAccountDefaultsToGlobalAccount(t *testing.T) {
+	opts := DefaultTestOptions
+	opts.Port = -1
+	opts.Users = []*User{{Username: "auth", Password: "pwd"}}
+	// Set up programmatically, so the config parser default doesn't apply.
+	opts.AuthCallout = &AuthCallout{
+		Issuer:    "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA",
+		AuthUsers: []string{"auth"},
+	}
+	s := RunServer(&opts)
+	defer s.Shutdown()
+	require_Equal(t, s.getOpts().AuthCallout.Account, globalAccountName)
+
+	ac, err := nats.Connect(s.ClientURL(), nats.UserInfo("auth", "pwd"))
+	require_NoError(t, err)
+	defer ac.Close()
+	_, err = ac.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+		user, si, _, _, _ := decodeAuthRequest(t, m.Data)
+		ujwt := createAuthUser(t, user, _EMPTY_, globalAccountName, _EMPTY_, nil, 10*time.Minute, nil)
+		m.Respond(serviceResponse(t, user, si.ID, ujwt, _EMPTY_, 0))
+	})
+	require_NoError(t, err)
+	require_NoError(t, ac.Flush())
+
+	nc, err := nats.Connect(s.ClientURL(), nats.UserInfo("user", "pwd"))
+	require_NoError(t, err)
+	defer nc.Close()
+
+	cid, err := nc.GetClientID()
+	require_NoError(t, err)
+	c := s.getClient(cid)
+	require_NotNil(t, c)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require_False(t, c.pubAllowed(AuthCalloutSubject))
+	require_False(t, c.canSubscribe(AuthCalloutSubject))
+}
+
+// Starts an operator mode auth callout test, whose auth callout places users in the auth account.
+// The returned connect function connects such a user.
+func newOperatorModeAuthCalloutTest(t *testing.T, limits *jwt.UserPermissionLimits) (*authTest, *jwt.AccountClaims, func() *nats.Conn) {
+	t.Helper()
+	_, spub := createKey(t)
+	sysJwt, err := jwt.NewAccountClaims(spub).Encode(oKp)
+	require_NoError(t, err)
+
+	akp, err := nkeys.FromSeed([]byte(authCalloutIssuerSeed))
+	require_NoError(t, err)
+	apub, err := akp.PublicKey()
+	require_NoError(t, err)
+	upub, svcCreds := createAuthServiceUser(t, akp)
+	t.Cleanup(func() { removeFile(t, svcCreds) })
+
+	authClaim := jwt.NewAccountClaims(apub)
+	authClaim.EnableExternalAuthorization(upub)
+	authClaim.Authorization.AllowedAccounts.Add(apub)
+	authJwt, err := authClaim.Encode(oKp)
+	require_NoError(t, err)
+
+	conf := fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		operator: %s
+		system_account: %s
+		resolver: MEM
+		resolver_preload: { %s: %s, %s: %s }
+	`, ojwt, spub, apub, authJwt, spub, sysJwt)
+
+	handler := func(m *nats.Msg) {
+		user, si, _, _, _ := decodeAuthRequest(t, m.Data)
+		ujwt := createAuthUser(t, user, _EMPTY_, apub, _EMPTY_, akp, 10*time.Minute, limits)
+		m.Respond(serviceResponse(t, user, si.ID, ujwt, _EMPTY_, 0))
+	}
+	at := NewAuthTest(t, conf, handler, nats.UserCredentials(svcCreds))
+	t.Cleanup(at.Cleanup)
+
+	creds := createBasicAccountUser(t, akp)
+	t.Cleanup(func() { removeFile(t, creds) })
+	return at, authClaim, func() *nats.Conn { return at.Connect(nats.UserCredentials(creds)) }
+}
+
+func TestAuthCalloutDefaultPermissionsUpdateKeepsAuthSubjectDeny(t *testing.T) {
+	// No permissions, so the user gets the account's default permissions.
+	at, authClaim, connect := newOperatorModeAuthCalloutTest(t, nil)
+	nc := connect()
+	acc, err := at.srv.LookupAccount(authClaim.Subject)
+	require_NoError(t, err)
+
+	// Set and then clear the default permissions.
+	for _, perms := range []jwt.Permissions{
+		{Pub: jwt.Permission{Allow: jwt.StringList{">"}}, Sub: jwt.Permission{Allow: jwt.StringList{">"}}},
+		{},
+	} {
+		authClaim.DefaultPermissions = perms
+		at.srv.UpdateAccountClaims(acc, authClaim)
+		requireAuthCalloutSubjectsDenied(t, at.srv, nc)
+		// The auth service must still receive requests and reply.
+		connect().Close()
+	}
+}
+
+func requireClientLimits(t *testing.T, s *Server, nc *nats.Conn, mpay, msubs int32) {
+	t.Helper()
+	cid, err := nc.GetClientID()
+	require_NoError(t, err)
+	c := s.getClient(cid)
+	require_NotNil(t, c)
+	c.mu.Lock()
+	gotMpay, gotMsubs := atomic.LoadInt32(&c.mpay), c.msubs
+	c.mu.Unlock()
+	require_Equal(t, gotMpay, mpay)
+	require_Equal(t, gotMsubs, msubs)
+}
+
+// Config mode is covered by TestAuthCalloutBasics, and scoped signing keys by testAuthCalloutScopedUser.
+func TestAuthCalloutUserLimits(t *testing.T) {
+	var j jwt.UserPermissionLimits
+	j.Payload = 64
+	j.Subs = 2
+	at, authClaim, connect := newOperatorModeAuthCalloutTest(t, &j)
+	nc := connect()
+	requireClientLimits(t, at.srv, nc, 64, 2)
+
+	// Limits must be kept when the account limits are applied again.
+	acc, err := at.srv.LookupAccount(authClaim.Subject)
+	require_NoError(t, err)
+	authClaim.Limits.Payload = 128
+	at.srv.UpdateAccountClaims(acc, authClaim)
+	requireClientLimits(t, at.srv, nc, 64, 2)
+}
+
+func TestAuthCalloutOnlyFirstReplyHandled(t *testing.T) {
+	conf := `
+		listen: "127.0.0.1:-1"
+		server_name: A
+		authorization {
+			timeout: 1s
+			users: [ { user: "auth", password: "pwd" } ]
+			auth_callout {
+				issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+				auth_users: [ auth ]
+			}
+		}
+	`
+	handler := func(m *nats.Msg) {
+		user, si, _, _, _ := decodeAuthRequest(t, m.Data)
+		ujwt := createAuthUser(t, user, _EMPTY_, globalAccountName, _EMPTY_, nil, 10*time.Minute, nil)
+		m.Respond(serviceResponse(t, user, si.ID, ujwt, _EMPTY_, 0))
+		// Duplicate replies, like a second service would send, must be ignored.
+		m.Respond(nil)
+		m.Respond(nil)
+	}
+	at := NewAuthTest(t, conf, handler, nats.UserInfo("auth", "pwd"))
+	defer at.Cleanup()
+
+	for i := range 5 {
+		nc, err := at.NewClient(nats.UserInfo(fmt.Sprintf("user%d", i), "pwd"))
+		require_NoError(t, err)
+		// The duplicate rejects must not close the connection.
+		time.Sleep(20 * time.Millisecond)
+		require_True(t, nc.IsConnected())
+		nc.Close()
+	}
+
+	// The service's connection must not be blocked by its ignored replies.
+	require_NoError(t, at.authClient.FlushTimeout(time.Second))
+}
+
+// Connects, authenticates through the auth callout and closes clients from many
+// goroutines, each as a user "u<i>" that the callout maps to the account "A<i>".
+// The callout service is a set of queue subscribers on one connection, like a
+// real service that answers several requests at once. The clients are in memory
+// (net.Pipe), so a long run does not use up the ephemeral ports.
+func BenchmarkAuthCalloutConnectCloseParallel(b *testing.B) {
+	const workers = 16
+	for _, accounts := range []int{1, 16} {
+		b.Run(fmt.Sprintf("accounts=%d", accounts), func(b *testing.B) {
+			var conf strings.Builder
+			conf.WriteString(`
+				listen: "127.0.0.1:-1"
+				server_name: B
+				system_account: SYS
+				accounts {
+					SYS {}
+					AUTH { users [ {user: "auth", password: "pwd"} ] }
+			`)
+			for i := 0; i < accounts; i++ {
+				fmt.Fprintf(&conf, "\t\t\t\tA%d {}\n", i)
+			}
+			conf.WriteString(`
+				}
+				authorization {
+					timeout: 10s
+					auth_callout {
+						issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+						account: AUTH
+						auth_users: [ auth ]
+					}
+				}
+			`)
+			s, _ := RunServerWithConfig(createConfFile(b, []byte(conf.String())))
+			defer s.Shutdown()
+
+			handler := func(m *nats.Msg) {
+				user, si, _, opts, _ := decodeAuthRequest(b, m.Data)
+				ujwt := createAuthUser(b, user, _EMPTY_, "A"+strings.TrimPrefix(opts.Username, "u"), _EMPTY_, nil, 0, nil)
+				m.Respond(serviceResponse(b, user, si.ID, ujwt, _EMPTY_, 0))
+			}
+			svc := natsConnect(b, s.ClientURL(), nats.UserInfo("auth", "pwd"))
+			defer svc.Close()
+			for range workers {
+				_, err := svc.QueueSubscribe(AuthCalloutSubject, "auth", handler)
+				require_NoError(b, err)
+			}
+			require_NoError(b, svc.Flush())
+
+			benchConnectClose(b, s, accounts)
+		})
+	}
+}
+
+// BenchmarkAuthCalloutWebSocketBurst models a connection storm: each iteration
+// is a burst of `burst` WebSocket clients that all start connecting at the same
+// moment, authenticate through the auth callout into named accounts, and close.
+// ns/op is the length of one burst. It also reports the median and 99th
+// percentile of the time one client spends in nats.Connect (TCP, WebSocket
+// upgrade, CONNECT, callout round trip, PONG).
+//
+// Unlike BenchmarkAuthCalloutConnectCloseParallel, the clients are real TCP
+// WebSocket connections, so each connection also takes the server paths of
+// createWSClient, not only the CONNECT processing and the callout.
+func BenchmarkAuthCalloutWebSocketBurst(b *testing.B) {
+	const workers = 16
+	for _, accounts := range []int{1, 16} {
+		for _, burst := range []int{200, 800} {
+			b.Run(fmt.Sprintf("accounts=%d/burst=%d", accounts, burst), func(b *testing.B) {
+				var conf strings.Builder
+				conf.WriteString(`
+					listen: "127.0.0.1:-1"
+					server_name: B
+					system_account: SYS
+					websocket { listen: "127.0.0.1:-1", no_tls: true }
+					accounts {
+						SYS {}
+						AUTH { users [ {user: "auth", password: "pwd"} ] }
+				`)
+				for i := 0; i < accounts; i++ {
+					fmt.Fprintf(&conf, "\t\t\t\t\tA%d {}\n", i)
+				}
+				conf.WriteString(`
+					}
+					authorization {
+						timeout: 10s
+						auth_callout {
+							issuer: "ABJHLOVMPA4CI6R5KLNGOB4GSLNIY7IOUPAJC4YFNDLQVIOBYQGUWVLA"
+							account: AUTH
+							auth_users: [ auth ]
+						}
+					}
+				`)
+				s, _ := RunServerWithConfig(createConfFile(b, []byte(conf.String())))
+				defer s.Shutdown()
+
+				handler := func(m *nats.Msg) {
+					user, si, _, opts, _ := decodeAuthRequest(b, m.Data)
+					ujwt := createAuthUser(b, user, _EMPTY_, "A"+strings.TrimPrefix(opts.Username, "u"), _EMPTY_, nil, 0, nil)
+					m.Respond(serviceResponse(b, user, si.ID, ujwt, _EMPTY_, 0))
+				}
+				svc := natsConnect(b, s.ClientURL(), nats.UserInfo("auth", "pwd"))
+				defer svc.Close()
+				for range workers {
+					_, err := svc.QueueSubscribe(AuthCalloutSubject, "auth", handler)
+					require_NoError(b, err)
+				}
+				require_NoError(b, svc.Flush())
+
+				wsURL := fmt.Sprintf("ws://127.0.0.1:%d", s.getOpts().Websocket.Port)
+				// Close with a reset instead of a graceful close, so that thousands of
+				// short connections do not use up the ephemeral ports in TIME_WAIT.
+				dialer := &lingerDialer{}
+
+				var (
+					lats   = make([]time.Duration, 0, burst*b.N)
+					failed atomic.Int64
+				)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					b.StopTimer()
+					var (
+						start = make(chan struct{})
+						wg    sync.WaitGroup
+						mu    sync.Mutex
+						local = make([]time.Duration, 0, burst)
+					)
+					wg.Add(burst)
+					for j := 0; j < burst; j++ {
+						go func(user string) {
+							defer wg.Done()
+							<-start
+							t0 := time.Now()
+							nc, err := nats.Connect(wsURL,
+								nats.UserInfo(user, "p"),
+								nats.SetCustomDialer(dialer),
+								nats.NoReconnect(),
+								nats.Timeout(20*time.Second))
+							d := time.Since(t0)
+							if err != nil {
+								failed.Add(1)
+								return
+							}
+							mu.Lock()
+							local = append(local, d)
+							mu.Unlock()
+							nc.Close()
+						}(fmt.Sprintf("u%d", j%accounts))
+					}
+					b.StartTimer()
+					close(start)
+					wg.Wait()
+					b.StopTimer()
+					lats = append(lats, local...)
+					// Let the server finish removing the closed clients, so that bursts
+					// do not overlap.
+					checkFor(b, 20*time.Second, 5*time.Millisecond, func() error {
+						if n := s.NumClients(); n != 1 {
+							return fmt.Errorf("%d clients still connected", n-1)
+						}
+						return nil
+					})
+					b.StartTimer()
+				}
+				b.StopTimer()
+				if f := failed.Load(); f > 0 {
+					b.Fatalf("%d of %d connections failed", f, burst*b.N)
+				}
+				slices.Sort(lats)
+				b.ReportMetric(float64(lats[len(lats)/2].Nanoseconds()), "p50-ns/connect")
+				b.ReportMetric(float64(lats[len(lats)*99/100].Nanoseconds()), "p99-ns/connect")
+			})
+		}
+	}
+}
+
+// lingerDialer dials TCP and makes Close send a reset (SO_LINGER 0).
+type lingerDialer struct{}
+
+func (lingerDialer) Dial(network, address string) (net.Conn, error) {
+	c, err := net.DialTimeout(network, address, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		tc.SetLinger(0)
+	}
+	return c, nil
+}
+
+func TestAuthCalloutPQDualXKeyAndCutover(t *testing.T) {
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+	sysKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-CALLOUT"
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opPQ)
+	require_NoError(t, err)
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	// Migrated callout account: immutable sub = A_old, PQ principal = P1, A_old temporarily in SigningKeys, plus PQ SK & scoped SK.
+	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	accOldPub, _ := accOld.PublicKey()
+	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accP1Pub, _ := accP1.PublicKey()
+	accSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accSKPub, _ := accSK.PublicKey()
+	accScopedSK, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	accScopedSKPub, _ := accScopedSK.PublicKey()
+
+	// Auth service users: one classical Ed25519 + one PQ ML-DSA-44.
+	svcEd, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	svcEdPub, _ := svcEd.PublicKey()
+	svcPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	svcPQPub, _ := svcPQ.PublicKey()
+	svcPQID, _ := svcPQ.ID()
+	svcPQSeed, _ := svcPQ.Seed()
+
+	// Sentinel user for unauthenticated clients to trigger callout.
+	sentKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	sentPub, _ := sentKP.PublicKey()
+	sentUC := jwt.NewUserClaims(sentPub)
+	sentUC.BearerToken = true
+	sentUC.IssuerAccount = accOldPub
+	sentJWT, err := sentUC.Encode(accSK)
+	require_NoError(t, err)
+
+	xwingKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+	require_NoError(t, err)
+	xwingPub, _ := xwingKP.PublicKey()
+
+	buildAccJWT := func(authUsers []string, xkey string, strict bool) string {
+		ac := jwt.NewAccountClaims(accOldPub)
+		ac.Name = "CALLOUT"
+		ac.PublicKey = accP1Pub
+		ac.StrictSigningKeyUsage = strict
+		ac.SigningKeys.Add(accSKPub)
+		if !strict {
+			ac.SigningKeys.Add(accOldPub)
+		}
+		us := jwt.NewUserScope()
+		us.Key = accScopedSKPub
+		us.Role = "scoped"
+		ac.SigningKeys.AddScopedSigner(us)
+		ac.Authorization.AuthUsers.Add(authUsers...)
+		ac.Authorization.AllowedAccounts.Add(accOldPub)
+		ac.Authorization.XKey = xkey
+		tok, err := ac.Encode(opPQ)
+		require_NoError(t, err)
+		return tok
+	}
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	// Phase A (rolling upgrade): mixed classical + PQ auth_users, no X-Wing XKey -> outbound stays Ed25519!
+	require_NoError(t, mr.Store(accOldPub, buildAccJWT([]string{svcEdPub, svcPQID}, "", false)))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	opts.DefaultSentinel = sentJWT
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	// Connect PQ auth service user.
+	svcUC := jwt.NewUserClaims(svcPQPub)
+	svcUC.IssuerAccount = accOldPub
+	svcJWT, err := svcUC.Encode(accSK)
+	require_NoError(t, err)
+	svcCreds, err := jwt.FormatUserConfigWithKey(svcJWT, svcPQSeed, accSKPub)
+	require_NoError(t, err)
+	svcCredsFile := filepath.Join(t.TempDir(), "svc.creds")
+	require_NoError(t, os.WriteFile(svcCredsFile, svcCreds, 0600))
+
+	ncSvc, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, svcCredsFile))
+	require_NoError(t, err)
+	defer ncSvc.Close()
+
+	var (
+		mu             sync.Mutex
+		lastReqAlg     string
+		lastReqSubj    string
+		respSigner     nkeys.KeyPair = accP1
+		respIssAccount string        = accOldPub
+		useXWing       bool
+	)
+
+	_, err = ncSvc.Subscribe("$SYS.REQ.USER.AUTH", func(m *nats.Msg) {
+		mu.Lock()
+		signer := respSigner
+		issAcc := respIssAccount
+		decrypt := useXWing
+		mu.Unlock()
+
+		payload := m.Data
+		srvXKey := m.Header.Get("Nats-Server-Xkey")
+		if decrypt && srvXKey != "" {
+			var derr error
+			payload, derr = xwingKP.Open(payload, srvXKey)
+			if derr != nil {
+				t.Errorf("xwing open failed: %v", derr)
+				return
+			}
+		}
+		ut, perr := jwt.ParseUnverified(string(payload))
+		if perr != nil {
+			t.Errorf("parse req failed: %v", perr)
+			return
+		}
+		rc, derr := jwt.DecodeAuthorizationRequestClaims(string(payload))
+		if derr != nil {
+			t.Errorf("decode req failed: %v", derr)
+			return
+		}
+		mu.Lock()
+		lastReqAlg = ut.Algorithm()
+		lastReqSubj = rc.Subject
+		mu.Unlock()
+
+		uc := jwt.NewUserClaims(rc.UserNkey)
+		uc.IssuerAccount = accOldPub
+		uJWT, err := uc.Encode(accSK)
+		if err != nil {
+			t.Errorf("encode user failed: %v", err)
+			return
+		}
+		resp := jwt.NewAuthorizationResponseClaims(rc.UserNkey)
+		resp.Audience = rc.Server.ID
+		resp.IssuerAccount = issAcc
+		resp.Jwt = uJWT
+		respTok, err := resp.Encode(signer)
+		if err != nil {
+			t.Errorf("encode resp failed: %v", err)
+			return
+		}
+		out := []byte(respTok)
+		if decrypt && srvXKey != "" {
+			out, err = xwingKP.Seal(out, srvXKey)
+			if err != nil {
+				t.Errorf("xwing seal failed: %v", err)
+				return
+			}
+		}
+		_ = m.Respond(out)
+	})
+	require_NoError(t, err)
+	require_NoError(t, ncSvc.Flush())
+
+	// Phase A: outbound request is Ed25519 (subject = A_old), inbound accepts ML-DSA response signed by P1!
+	nc1, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc1.Close()
+	mu.Lock()
+	require_Equal(t, lastReqAlg, jwt.AlgorithmNkey)
+	require_Equal(t, lastReqSubj, accOldPub)
+	mu.Unlock()
+
+	// Phase A2: inbound also accepts classical Ed25519 response signed by A_old (while in SigningKeys).
+	mu.Lock()
+	respSigner = accOld
+	respIssAccount = ""
+	mu.Unlock()
+	nc2, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc2.Close()
+
+	// Outer response signed by P1 without IssuerAccount = A_old must be rejected, saying what to set.
+	mu.Lock()
+	respSigner = accP1
+	respIssAccount = ""
+	mu.Unlock()
+	l := &captureWarnLogger{warn: make(chan string, 10)}
+	s.SetLogger(l, false, false)
+	ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	if ncBad != nil {
+		ncBad.Close()
+	}
+	require_Error(t, err)
+	accP1ID, err := accP1.ID()
+	require_NoError(t, err)
+	select {
+	case w := <-l.warn:
+		require_Contains(t, w, fmt.Sprintf("signed by %q must set issuer_account to the callout account %q", accP1ID, accOldPub))
+	case <-time.After(time.Second):
+		t.Fatal("Expected a warning for the missing issuer account")
+	}
+
+	// Outer response signed by a scoped UserScope signing key must be rejected.
+	mu.Lock()
+	respSigner = accScopedSK
+	respIssAccount = accOldPub
+	mu.Unlock()
+	ncScopedBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	if ncScopedBad != nil {
+		ncScopedBad.Close()
+	}
+	require_Error(t, err)
+
+	// Phase B: remove classical Ed25519 auth_user (all AuthUsers now PQ) -> outbound automatically cuts over to ML-DSA!
+	acc, err := s.LookupAccount(accOldPub)
+	require_NoError(t, err)
+	allPQJWT := buildAccJWT([]string{svcPQID}, "", false)
+	require_NoError(t, mr.Store(accOldPub, allPQJWT))
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, allPQJWT))
+
+	mu.Lock()
+	respSigner = accSK
+	respIssAccount = accOldPub
+	mu.Unlock()
+	nc3, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc3.Close()
+	mu.Lock()
+	require_Equal(t, lastReqAlg, jwt.AlgorithmMLDSA44)
+	require_Equal(t, lastReqSubj, accOldPub)
+	mu.Unlock()
+
+	// Phase C: mixed AuthUsers + X-Wing XKey -> outbound cuts over to ML-DSA + X-Wing encryption!
+	// (X-Wing uses X25519+ChaCha20 internally, so server xkeys are disabled under strict FIPS 140-3.)
+	if !fips140.Enabled() {
+		xwingJWT := buildAccJWT([]string{svcEdPub, svcPQID}, xwingPub, false)
+		require_NoError(t, mr.Store(accOldPub, xwingJWT))
+		require_NoError(t, s.updateAccountWithClaimJWT(acc, xwingJWT))
+
+		mu.Lock()
+		useXWing = true
+		respSigner = accSK
+		respIssAccount = accOldPub
+		mu.Unlock()
+		nc4, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+		require_NoError(t, err)
+		nc4.Close()
+		mu.Lock()
+		require_Equal(t, lastReqAlg, jwt.AlgorithmMLDSA44)
+		require_Equal(t, lastReqSubj, accOldPub)
+		mu.Unlock()
+	}
+
+	// Phase D: Account.StrictSigningKeyUsage = true rejects outer response signed by P1, allows SK!
+	strictXKey := xwingPub
+	if fips140.Enabled() {
+		strictXKey = ""
+	}
+	strictJWT := buildAccJWT([]string{svcPQID}, strictXKey, true)
+	require_NoError(t, mr.Store(accOldPub, strictJWT))
+	require_NoError(t, s.updateAccountWithClaimJWT(acc, strictJWT))
+
+	mu.Lock()
+	respSigner = accP1
+	respIssAccount = accOldPub
+	mu.Unlock()
+	ncStrictBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	if ncStrictBad != nil {
+		ncStrictBad.Close()
+	}
+	require_Error(t, err)
+	mu.Lock()
+	respSigner = accSK
+	respIssAccount = accOldPub
+	mu.Unlock()
+	nc5, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+	require_NoError(t, err)
+	nc5.Close()
+}
+
+func TestAuthCalloutNegativeSignerChecks(t *testing.T) {
+	// Operator-mode negative checks for both classical Ed25519 and PQ ML-DSA-44,
+	// covering plaintext and encrypted responses:
+	// 1. Scoped signing key rejected
+	// 2. Account identity key rejected under operator or account StrictSigningKeyUsage
+	// 3. Unknown signing key rejected (including when encrypted)
+	for _, alg := range []struct {
+		name          string
+		alg           nkeys.Alg
+		xkeyAlg       nkeys.Alg
+		encrypted     bool
+		accountStrict bool
+	}{
+		{"ed25519_plain", nkeys.AlgEd25519, nkeys.AlgX25519, false, false},
+		{"ed25519_encrypted", nkeys.AlgEd25519, nkeys.AlgX25519, true, false},
+		{"mldsa44_plain", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, false, false},
+		{"mldsa44_encrypted", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true, false},
+		{"ed25519_plain_account_strict", nkeys.AlgEd25519, nkeys.AlgX25519, false, true},
+		{"mldsa44_encrypted_account_strict", nkeys.AlgMLDSA44, nkeys.AlgXWingMLDSA44, true, true},
+	} {
+		t.Run(alg.name, func(t *testing.T) {
+			if alg.encrypted && fips140.Enabled() {
+				t.Skip("server xkeys are disabled under strict FIPS 140-3")
+			}
+			opKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg.alg)
+			require_NoError(t, err)
+			opPub, _ := opKP.PublicKey()
+			opSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, alg.alg)
+			require_NoError(t, err)
+			opSKPub, _ := opSK.PublicKey()
+
+			sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			sysPub, _ := sysKP.PublicKey()
+			sysID, _ := sysKP.ID()
+
+			oc := jwt.NewOperatorClaims(opPub)
+			oc.Name = "OP-STRICT"
+			oc.SystemAccount = sysID
+			oc.StrictSigningKeyUsage = !alg.accountStrict
+			oc.SigningKeys.Add(opSKPub)
+			_, err = oc.Encode(opKP)
+			require_NoError(t, err)
+
+			sysAC := jwt.NewAccountClaims(sysPub)
+			sysAC.Name = "SYS"
+			sysJWT, err := sysAC.Encode(opSK)
+			require_NoError(t, err)
+
+			accKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			accPub, _ := accKP.PublicKey()
+			accID, _ := accKP.ID()
+
+			unscopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			unscopedSKPub, _ := unscopedSK.PublicKey()
+
+			scopedSK, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+			scopedSKPub, _ := scopedSK.PublicKey()
+
+			unknownKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, alg.alg)
+			require_NoError(t, err)
+
+			svcUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg.alg)
+			require_NoError(t, err)
+			svcUserPub, _ := svcUser.PublicKey()
+			svcUserID, _ := svcUser.ID()
+			svcUserSeed, _ := svcUser.Seed()
+
+			var xkp nkeys.KeyPair
+			var xpub string
+			if alg.encrypted {
+				xkp, err = nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, alg.xkeyAlg)
+				require_NoError(t, err)
+				xpub, _ = xkp.PublicKey()
+			}
+
+			ac := jwt.NewAccountClaims(accPub)
+			ac.Name = "AUTH"
+			ac.SigningKeys.Add(unscopedSKPub)
+			us := jwt.NewUserScope()
+			us.Key = scopedSKPub
+			us.Role = "scoped"
+			ac.SigningKeys.AddScopedSigner(us)
+			ac.Authorization.AuthUsers.Add(svcUserID)
+			ac.Authorization.AllowedAccounts.Add(accID)
+			ac.Authorization.XKey = xpub
+			ac.StrictSigningKeyUsage = alg.accountStrict
+			acJWT, err := ac.Encode(opSK)
+			require_NoError(t, err)
+
+			// Auth service user must be signed by unscopedSK (since operator has StrictSigningKeyUsage).
+			svcUC := jwt.NewUserClaims(svcUserPub)
+			svcUC.IssuerAccount = accID
+			svcJWT, err := svcUC.Encode(unscopedSK)
+			require_NoError(t, err)
+			var svcCreds []byte
+			if alg.alg.IsPostQuantum() {
+				svcCreds, err = jwt.FormatUserConfigWithKey(svcJWT, svcUserSeed, unscopedSKPub)
+			} else {
+				svcCreds, err = jwt.FormatUserConfig(svcJWT, svcUserSeed)
+			}
+			require_NoError(t, err)
+			svcFile := filepath.Join(t.TempDir(), "svc.creds")
+			require_NoError(t, os.WriteFile(svcFile, svcCreds, 0600))
+
+			// Sentinel bearer user.
+			sentKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, alg.alg)
+			require_NoError(t, err)
+			sentPub, _ := sentKP.PublicKey()
+			sentUC := jwt.NewUserClaims(sentPub)
+			sentUC.BearerToken = true
+			sentUC.IssuerAccount = accID
+			sentJWT, err := sentUC.Encode(unscopedSK)
+			require_NoError(t, err)
+
+			mr := &MemAccResolver{}
+			require_NoError(t, mr.Store(sysID, sysJWT))
+			require_NoError(t, mr.Store(accID, acJWT))
+			opts := DefaultOptions()
+			opts.Port = -1
+			opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+			opts.AccountResolver = mr
+			opts.DefaultSentinel = sentJWT
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			var svcOpt nats.Option
+			if alg.alg.IsPostQuantum() {
+				svcOpt = pqUserCredentials(t, svcFile)
+			} else {
+				svcOpt = nats.UserCredentials(svcFile)
+			}
+			svcNC, err := nats.Connect(s.ClientURL(), svcOpt)
+			require_NoError(t, err)
+			defer svcNC.Close()
+
+			var mu sync.Mutex
+			var respSigner nkeys.KeyPair = unscopedSK
+			var respIssAcc = accID
+
+			_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+				payload := m.Data
+				srvXKey := m.Header.Get(AuthRequestXKeyHeader)
+				if xkp != nil && srvXKey != "" {
+					var decErr error
+					payload, decErr = xkp.Open(payload, srvXKey)
+					if decErr != nil {
+						return
+					}
+				}
+				ut, uerr := jwt.ParseUnverified(string(payload))
+				if uerr != nil {
+					return
+				}
+				req, ok := ut.UnverifiedClaims().(*jwt.AuthorizationRequestClaims)
+				if !ok {
+					return
+				}
+				uc := jwt.NewUserClaims(req.UserNkey)
+				uc.IssuerAccount = accID
+				uJWT, uerr := uc.Encode(unscopedSK)
+				if uerr != nil {
+					return
+				}
+				mu.Lock()
+				signer := respSigner
+				issAcc := respIssAcc
+				mu.Unlock()
+				rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+				rc.Audience = req.Server.ID
+				rc.IssuerAccount = issAcc
+				rc.Jwt = uJWT
+				rJWT, rerr := rc.Encode(signer)
+				if rerr != nil {
+					return
+				}
+				out := []byte(rJWT)
+				if xkp != nil && srvXKey != "" {
+					out, rerr = xkp.Seal(out, srvXKey)
+					if rerr != nil {
+						return
+					}
+				}
+				_ = m.Respond(out)
+			})
+			require_NoError(t, err)
+			require_NoError(t, svcNC.Flush())
+
+			// Sanity: valid unscoped signing key succeeds.
+			ncOK, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+			require_NoError(t, err)
+			ncOK.Close()
+
+			logger := &captureWarnLogger{warn: make(chan string, 100)}
+			s.SetLogger(logger, false, false)
+			requireRejected := func(signer nkeys.KeyPair, issAcc string) {
+				t.Helper()
+				mu.Lock()
+				respSigner = signer
+				respIssAcc = issAcc
+				mu.Unlock()
+				ncBad, err := nats.Connect(s.ClientURL(), nats.NoReconnect())
+				if ncBad != nil {
+					ncBad.Close()
+				}
+				require_Error(t, err)
+				for {
+					select {
+					case w := <-logger.warn:
+						if w == "Auth callout signing key is unknown" {
+							return
+						}
+					case <-time.After(time.Second):
+						t.Fatal("Expected the auth callout signing key to be rejected as unknown")
+					}
+				}
+			}
+
+			// Case 1: scoped signing key rejected.
+			requireRejected(scopedSK, accID)
+
+			// Case 2: account identity key rejected under operator or account StrictSigningKeyUsage.
+			requireRejected(accKP, "")
+
+			// Case 3: unknown key rejected (even when encrypted).
+			requireRejected(unknownKP, accID)
+		})
+	}
+
+	// Config-mode encrypted response signed by a key other than configured issuer is rejected.
+	t.Run("config_mode_encrypted_wrong_issuer", func(t *testing.T) {
+		if fips140.Enabled() {
+			t.Skip("server xkeys are disabled under strict FIPS 140-3")
+		}
+		issuerKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		issuerPub, _ := issuerKP.PublicKey()
+		otherKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+		require_NoError(t, err)
+		xkp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
+		require_NoError(t, err)
+		xpub, _ := xkp.PublicKey()
+
+		conf := createConfFile(t, fmt.Appendf(nil, `
+			port: -1
+			accounts {
+				AUTH: {
+					users: [
+						{user: auth, password: secret}
+					]
+				}
+				APP: {}
+			}
+			authorization {
+				auth_callout {
+					issuer: %s
+					auth_users: [auth]
+					account: AUTH
+					xkey: %s
+				}
+			}
+		`, issuerPub, xpub))
+		defer removeFile(t, conf)
+		s, _ := RunServerWithConfig(conf)
+		defer s.Shutdown()
+
+		svcNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("auth", "secret"))
+		require_NoError(t, err)
+		defer svcNC.Close()
+
+		var mu sync.Mutex
+		var signer nkeys.KeyPair = issuerKP
+		_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+			srvXKey := m.Header.Get(AuthRequestXKeyHeader)
+			dec, derr := xkp.Open(m.Data, srvXKey)
+			if derr != nil {
+				return
+			}
+			ut, uerr := jwt.ParseUnverified(string(dec))
+			if uerr != nil {
+				return
+			}
+			req, ok := ut.UnverifiedClaims().(*jwt.AuthorizationRequestClaims)
+			if !ok {
+				return
+			}
+			uc := jwt.NewUserClaims(req.UserNkey)
+			uc.Audience = "APP"
+			uJWT, uerr := uc.Encode(issuerKP)
+			if uerr != nil {
+				return
+			}
+			mu.Lock()
+			sKP := signer
+			mu.Unlock()
+			rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+			rc.Audience = req.Server.ID
+			rc.Jwt = uJWT
+			rJWT, rerr := rc.Encode(sKP)
+			if rerr != nil {
+				return
+			}
+			sealed, serr := xkp.Seal([]byte(rJWT), srvXKey)
+			if serr != nil {
+				return
+			}
+			_ = m.Respond(sealed)
+		})
+		require_NoError(t, err)
+		require_NoError(t, svcNC.Flush())
+
+		// Valid issuer succeeds.
+		ncOK, err := nats.Connect(s.ClientURL(), nats.UserInfo("bob", "pw"), nats.NoReconnect())
+		require_NoError(t, err)
+		ncOK.Close()
+
+		// Different account key (other than configured issuer) rejected even when encrypted.
+		mu.Lock()
+		signer = otherKP
+		mu.Unlock()
+		ncBad, err := nats.Connect(s.ClientURL(), nats.UserInfo("bob", "pw"), nats.NoReconnect())
+		if ncBad != nil {
+			ncBad.Close()
+		}
+		require_Error(t, err)
+	})
+}
+
+func TestAuthCalloutAltServerIDSystemRequests(t *testing.T) {
+	// PQ operator -> server primary ID is ML-DSA-44 (NPQ...).
+	// Classical Ed25519 callout account -> server signs callout request with legacy Ed25519 key (N... != s.ID()).
+	// Verify $SYS.REQ.SERVER.<req.Server.ID>.IDZ, VARZ, and KICK all work via the alternate server ID.
+	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	opPQPub, _ := opPQ.PublicKey()
+
+	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysPub, _ := sysKP.PublicKey()
+	sysID, _ := sysKP.ID()
+
+	oc := jwt.NewOperatorClaims(opPQPub)
+	oc.Name = "OP-ALTID"
+	oc.SystemAccount = sysID
+	_, err = oc.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysAC := jwt.NewAccountClaims(sysPub)
+	sysAC.Name = "SYS"
+	sysJWT, err := sysAC.Encode(opPQ)
+	require_NoError(t, err)
+
+	sysUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	sysUserPub, _ := sysUser.PublicKey()
+	sysUserSeed, _ := sysUser.Seed()
+	sysUserJWT, err := jwt.NewUserClaims(sysUserPub).Encode(sysKP)
+	require_NoError(t, err)
+	sysCreds, err := jwt.FormatUserConfigWithKey(sysUserJWT, sysUserSeed, sysPub)
+	require_NoError(t, err)
+	sysFile := filepath.Join(t.TempDir(), "sys.creds")
+	require_NoError(t, os.WriteFile(sysFile, sysCreds, 0600))
+
+	// Classical Ed25519 callout account.
+	accEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	accEdPub, _ := accEd.PublicKey()
+	svcEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	svcEdPub, _ := svcEd.PublicKey()
+	svcEdSeed, _ := svcEd.Seed()
+	svcEdJWT, err := jwt.NewUserClaims(svcEdPub).Encode(accEd)
+	require_NoError(t, err)
+	svcEdCreds, err := jwt.FormatUserConfig(svcEdJWT, svcEdSeed)
+	require_NoError(t, err)
+	svcEdFile := filepath.Join(t.TempDir(), "svc.creds")
+	require_NoError(t, os.WriteFile(svcEdFile, svcEdCreds, 0600))
+
+	ac := jwt.NewAccountClaims(accEdPub)
+	ac.Name = "AUTH-ED"
+	ac.Authorization.AuthUsers.Add(svcEdPub)
+	ac.Authorization.AllowedAccounts.Add(accEdPub)
+	acJWT, err := ac.Encode(opPQ)
+	require_NoError(t, err)
+
+	sentEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	sentEdPub, _ := sentEd.PublicKey()
+	sentUC := jwt.NewUserClaims(sentEdPub)
+	sentUC.BearerToken = true
+	sentJWT, err := sentUC.Encode(accEd)
+	require_NoError(t, err)
+
+	mr := &MemAccResolver{}
+	require_NoError(t, mr.Store(sysID, sysJWT))
+	require_NoError(t, mr.Store(accEdPub, acJWT))
+
+	opts := DefaultOptions()
+	opts.Port = -1
+	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
+	opts.AccountResolver = mr
+	opts.DefaultSentinel = sentJWT
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	svcNC, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcEdFile))
+	require_NoError(t, err)
+	defer svcNC.Close()
+
+	var mu sync.Mutex
+	var altServerID string
+	var clientCID uint64
+
+	_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+		ut, uerr := jwt.ParseUnverified(string(m.Data))
+		if uerr != nil {
+			return
+		}
+		req, ok := ut.UnverifiedClaims().(*jwt.AuthorizationRequestClaims)
+		if !ok {
+			return
+		}
+		mu.Lock()
+		altServerID = req.Server.ID
+		clientCID = req.ClientInformation.ID
+		mu.Unlock()
+		uc := jwt.NewUserClaims(req.UserNkey)
+		uJWT, _ := uc.Encode(accEd)
+		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+		rc.Audience = req.Server.ID
+		rc.Jwt = uJWT
+		rJWT, _ := rc.Encode(accEd)
+		_ = m.Respond([]byte(rJWT))
+	})
+	require_NoError(t, err)
+	require_NoError(t, svcNC.Flush())
+
+	closedCh := make(chan struct{}, 1)
+	clientNC, err := nats.Connect(s.ClientURL(), nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) {
+		select {
+		case closedCh <- struct{}{}:
+		default:
+		}
+	}))
+	require_NoError(t, err)
+	defer clientNC.Close()
+
+	mu.Lock()
+	gotAltID := altServerID
+	gotCID := clientCID
+	mu.Unlock()
+	require_NotEqual(t, gotAltID, "")
+	require_NotEqual(t, gotAltID, s.ID())
+	require_True(t, gotCID > 0)
+
+	sysNC, err := nats.Connect(s.ClientURL(), pqUserCredentials(t, sysFile))
+	require_NoError(t, err)
+	defer sysNC.Close()
+
+	// $SYS.REQ.SERVER.<altID>.IDZ returns this server's canonical ID.
+	resp, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	var idResp ServerID
+	require_NoError(t, json.Unmarshal(resp.Data, &idResp))
+	require_Equal(t, idResp.ID, s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.VARZ succeeds.
+	resp, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.VARZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.KICK disconnects the callout-authenticated client by CID.
+	kickPayload, err := json.Marshal(&KickClientReq{CID: gotCID})
+	require_NoError(t, err)
+	_, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.KICK", gotAltID), kickPayload, 2*time.Second)
+	require_NoError(t, err)
+
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Expected client to be disconnected via alternate server ID KICK")
+	}
+}
+
+func TestAuthCalloutAltServerIDSystemRequestsPQIssuerConfigMode(t *testing.T) {
+	// Classical server, ML-DSA-44 config-mode issuer: the request is signed with the server's PQ alt key.
+	issuerKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+	require_NoError(t, err)
+	issuerPub, _ := issuerKP.PublicKey()
+
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		port: -1
+		system_account: SYS
+		accounts {
+			AUTH: { users: [{user: auth, password: pwd}] }
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+		authorization {
+			auth_callout {
+				issuer: %s
+				auth_users: [auth, sys]
+				account: AUTH
+			}
+		}
+	`, issuerPub))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_False(t, nkeys.Algorithm(s.ID()).IsPostQuantum())
+
+	authNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("auth", "pwd"))
+	require_NoError(t, err)
+	defer authNC.Close()
+
+	var mu sync.Mutex
+	var altServerID string
+	var clientCID uint64
+	_, err = authNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
+		req, err := jwt.DecodeAuthorizationRequestClaims(string(m.Data))
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		altServerID = req.Server.ID
+		clientCID = req.ClientInformation.ID
+		mu.Unlock()
+		uc := jwt.NewUserClaims(req.UserNkey)
+		uc.Audience = "AUTH"
+		uJWT, err := uc.Encode(issuerKP)
+		if err != nil {
+			return
+		}
+		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+		rc.Audience = req.Server.ID
+		rc.Jwt = uJWT
+		rJWT, err := rc.Encode(issuerKP)
+		if err != nil {
+			return
+		}
+		_ = m.Respond([]byte(rJWT))
+	})
+	require_NoError(t, err)
+	require_NoError(t, authNC.Flush())
+
+	closedCh := make(chan struct{}, 1)
+	clientNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("user", "pwd"), nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) {
+		select {
+		case closedCh <- struct{}{}:
+		default:
+		}
+	}))
+	require_NoError(t, err)
+	defer clientNC.Close()
+
+	mu.Lock()
+	gotAltID, gotCID := altServerID, clientCID
+	mu.Unlock()
+	require_NotEqual(t, gotAltID, s.ID())
+	require_Equal(t, nkeys.Algorithm(gotAltID), nkeys.AlgMLDSA44)
+	require_True(t, gotCID > 0)
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+
+	// $SYS.REQ.SERVER.<altID>.IDZ returns this server's canonical ID.
+	resp, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	var idResp ServerID
+	require_NoError(t, json.Unmarshal(resp.Data, &idResp))
+	require_Equal(t, idResp.ID, s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.VARZ succeeds.
+	resp, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.VARZ", gotAltID), nil, 2*time.Second)
+	require_NoError(t, err)
+	require_Contains(t, string(resp.Data), s.ID())
+
+	// $SYS.REQ.SERVER.<altID>.KICK disconnects the callout-authenticated client by CID.
+	kickPayload, err := json.Marshal(&KickClientReq{CID: gotCID})
+	require_NoError(t, err)
+	_, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.KICK", gotAltID), kickPayload, 2*time.Second)
+	require_NoError(t, err)
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Expected client to be disconnected via alternate server ID KICK")
+	}
+}
+
+func TestAuthCalloutAltServerIDDroppedWhenPQKeyReplaced(t *testing.T) {
+	tmpl := `
+		port: -1
+		allowed_algorithms: ["ed25519", %q]
+		system_account: SYS
+		accounts {
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+	`
+	conf := createConfFile(t, fmt.Appendf(nil, tmpl, "ML-DSA-44"))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_False(t, nkeys.Algorithm(s.ID()).IsPostQuantum())
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+	idz := func(id string) error {
+		_, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", id), nil, time.Second)
+		return err
+	}
+
+	_, oldID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_Equal(t, nkeys.Algorithm(oldID), nkeys.AlgMLDSA44)
+	require_NoError(t, idz(oldID))
+
+	require_NoError(t, os.WriteFile(conf, fmt.Appendf(nil, tmpl, "ML-DSA-65"), 0600))
+	require_NoError(t, s.Reload())
+	_, newID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_Equal(t, nkeys.Algorithm(newID), nkeys.AlgMLDSA65)
+	require_NoError(t, idz(newID))
+	require_Error(t, idz(oldID), nats.ErrNoResponders)
+
+	// A caller that read the replaced key before the reload doesn't subscribe its ID again.
+	s.ensureAltServerIDSubscribed(oldID)
+	require_Error(t, idz(oldID), nats.ErrNoResponders)
+}
+
+func TestAuthCalloutPQServerKeyReplacedKeepsServerID(t *testing.T) {
+	tmpl := `
+		port: -1
+		allowed_algorithms: [%q]
+		system_account: SYS
+		accounts {
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+	`
+	conf := createConfFile(t, fmt.Appendf(nil, tmpl, "ML-DSA-44"))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_Equal(t, nkeys.Algorithm(s.ID()), nkeys.AlgMLDSA44)
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+
+	// The server's own ML-DSA-44 key is replaced as the callout signer, but its ID keeps addressing the server.
+	require_NoError(t, os.WriteFile(conf, fmt.Appendf(nil, tmpl, "ML-DSA-65"), 0600))
+	require_NoError(t, s.Reload())
+	_, newID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_Equal(t, nkeys.Algorithm(newID), nkeys.AlgMLDSA65)
+	for _, id := range []string{s.ID(), newID} {
+		_, err = sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", id), nil, time.Second)
+		require_NoError(t, err)
+	}
+}
+
+func TestAuthCalloutConfigModeIssuerDisallowedByAllowedAlgorithms(t *testing.T) {
+	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	issuerEdPub, _ := issuerEd.PublicKey()
+
+	renderConf := func(algsLine string) []byte {
+		return fmt.Appendf(nil, `
+			port: -1
+			%s
+			accounts {
+				AUTH: {
+					users: [{user: auth, password: secret}]
+				}
+			}
+			authorization {
+				auth_callout {
+					issuer: %s
+					auth_users: [auth]
+					account: AUTH
+				}
+			}
+		`, algsLine, issuerEdPub)
+	}
+
+	// 1. Cold startup with Ed25519 issuer and PQ-only allowed_algorithms must fail.
+	confBad := createConfFile(t, renderConf(`allowed_algorithms: ["ML-DSA-44"]`))
+	defer removeFile(t, confBad)
+	optsBad, err := ProcessConfigFile(confBad)
+	require_NoError(t, err)
+	sBad, err := NewServer(optsBad)
+	if sBad != nil {
+		sBad.Shutdown()
+	}
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "auth_callout issuer")
+
+	// 2. Reload tightening allowed_algorithms to ["ML-DSA-44"] while Ed25519 issuer is configured must fail.
+	conf := createConfFile(t, renderConf(""))
+	defer removeFile(t, conf)
+	s, opts := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	reloadConf := fmt.Sprintf(`
+		port: %d
+		allowed_algorithms: ["ML-DSA-44"]
+		accounts {
+			AUTH: {
+				users: [{user: auth, password: secret}]
+			}
+		}
+		authorization {
+			auth_callout {
+				issuer: %s
+				auth_users: [auth]
+				account: AUTH
+			}
+		}
+	`, opts.Port, issuerEdPub)
+	require_NoError(t, os.WriteFile(conf, []byte(reloadConf), 0600))
+	err = s.Reload()
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "auth_callout issuer")
+}
+
+func TestAuthCalloutConfigModeXWingXKeyDisallowedByAllowedAlgorithms(t *testing.T) {
+	issuerEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	issuerEdPub, _ := issuerEd.PublicKey()
+	xkp, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
+	require_NoError(t, err)
+	xpub, _ := xkp.PublicKey()
+
+	newServer := func(algs string) (*Server, error) {
+		t.Helper()
+		conf := createConfFile(t, fmt.Appendf(nil, `
+			port: -1
+			allowed_algorithms: [%s]
+			accounts {
+				AUTH: {
+					users: [{user: auth, password: secret}]
+				}
+			}
+			authorization {
+				auth_callout {
+					issuer: %s
+					xkey: %s
+					auth_users: [auth]
+					account: AUTH
+				}
+			}
+		`, algs, issuerEdPub, xpub))
+		defer removeFile(t, conf)
+		opts, err := ProcessConfigFile(conf)
+		require_NoError(t, err)
+		s, err := NewServer(opts)
+		if s != nil {
+			s.Shutdown()
+		}
+		return s, err
+	}
+
+	_, err = newServer(`"ed25519-nkey"`)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "auth_callout xkey")
+
+	_, err = newServer(`"ed25519-nkey", "ML-DSA-65"`)
+	require_NoError(t, err)
+}
+
+func TestAuthCalloutAltServerIDInIDZ(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		port: -1
+		allowed_algorithms: ["ed25519", "ML-DSA-44"]
+		system_account: SYS
+		accounts {
+			SYS: { users: [{user: sys, password: pwd}] }
+		}
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+	require_False(t, nkeys.Algorithm(s.ID()).IsPostQuantum())
+
+	sysNC, err := nats.Connect(s.ClientURL(), nats.UserInfo("sys", "pwd"))
+	require_NoError(t, err)
+	defer sysNC.Close()
+	idz := func() ServerID {
+		resp, err := sysNC.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.IDZ", s.ID()), nil, time.Second)
+		require_NoError(t, err)
+		var id ServerID
+		require_NoError(t, json.Unmarshal(resp.Data, &id))
+		return id
+	}
+	require_Len(t, len(idz().AltIDs), 0)
+
+	_, altID, err := s.authCalloutSigner(false)
+	require_NoError(t, err)
+	require_NotEqual(t, altID, s.ID())
+	id := idz()
+	require_Equal(t, id.ID, s.ID())
+	require_Len(t, len(id.AltIDs), 1)
+	require_Equal(t, id.AltIDs[0], altID)
 }

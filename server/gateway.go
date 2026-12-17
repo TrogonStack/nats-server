@@ -185,7 +185,7 @@ type srvGateway struct {
 // Subject interest tally. Also indicates if the key in the map is a
 // queue or not.
 type sitally struct {
-	n int32 // number of subscriptions directly matching
+	n int64 // number of subscriptions directly matching
 	q bool  // indicate that this is a queue
 }
 
@@ -204,7 +204,7 @@ type gatewayCfg struct {
 type gateway struct {
 	name       string
 	cfg        *gatewayCfg
-	connectURL *url.URL          // Needed when sending CONNECT after receiving INFO from remote
+	connectURL *url.URL          // URL used to solicit this outbound connection (used for CONNECT and logging)
 	outsim     *sync.Map         // Per-account subject interest (or no-interest) (outbound conn)
 	insim      map[string]*insie // Per-account subject no-interest sent or modeInterestOnly mode (inbound conn)
 
@@ -815,7 +815,7 @@ func (s *Server) createGateway(cfg *gatewayCfg, url *url.URL, conn net.Conn) {
 		// the remote's INFO protocol, save the URL we need to connect to.
 		c.gw.connectURL = url
 
-		c.Noticef("Creating outbound gateway connection to %q", cfgName)
+		c.Noticef("Creating outbound gateway connection to %q (%s)", cfgName, url.Host)
 	} else {
 		c.flags.set(expectConnect)
 		// Inbound gateway connection
@@ -922,7 +922,15 @@ func (s *Server) createGateway(cfg *gatewayCfg, url *url.URL, conn net.Conn) {
 	// that the connection is not stale until the first INFO from the remote
 	// is received.
 	if solicit {
-		c.watchForStaleConnection(adjustPingInterval(GATEWAY, opts.PingInterval), opts.MaxPingsOut)
+		pingInterval := opts.PingInterval
+		pingMax := opts.MaxPingsOut
+		if opts.Gateway.PingInterval > 0 {
+			pingInterval = opts.Gateway.PingInterval
+		}
+		if opts.Gateway.MaxPingsOut > 0 {
+			pingMax = opts.Gateway.MaxPingsOut
+		}
+		c.watchForStaleConnection(adjustPingInterval(GATEWAY, pingInterval), pingMax)
 	}
 
 	c.mu.Unlock()
@@ -940,7 +948,6 @@ func (c *client) sendGatewayConnect(opts *Options) {
 	tlsRequired := c.gw.cfg.TLSConfig != nil
 	c.gw.cfg.RUnlock()
 	url := c.gw.connectURL
-	c.gw.connectURL = nil
 	var user, pass string
 	if userInfo := url.User; userInfo != nil {
 		user = userInfo.Username()
@@ -1807,7 +1814,8 @@ func (s *Server) removeRemoteGatewayConnection(c *client) {
 		// Update number of totalQSubs for this gateway
 		qSubsRemoved := int64(0)
 		c.mu.Lock()
-		for _, sub := range c.subs {
+		subs := c.subs
+		for _, sub := range subs {
 			if sub.queue != nil {
 				qSubsRemoved++
 			}
@@ -1817,6 +1825,19 @@ func (s *Server) removeRemoteGatewayConnection(c *client) {
 		// Update total count of qsubs in remote gateways.
 		atomic.AddInt64(&c.srv.gateway.totalQSubs, -qSubsRemoved)
 
+		// Undo the leafnode updates that processGatewayRSub did for each RS+.
+		// Skip this on shutdown, the leafnodes are going away too.
+		if !s.isShuttingDown() {
+			// Collect the updated leafnodes and flush each once at the end.
+			pc := &client{pcd: make(map[*client]struct{})}
+			for key, sub := range subs {
+				// The key is "<account> <subject>[ <queue>]".
+				if accName, _, ok := strings.Cut(key, " "); ok {
+					s.updateInterestForAccountOnGateway(accName, sub, -1, pc)
+				}
+			}
+			pc.flushClients(0)
+		}
 	} else {
 		var subsa [1024]*subscription
 		var subs = subsa[:0]
@@ -1852,6 +1873,12 @@ func (s *Server) GatewayAddr() *net.TCPAddr {
 func (c *client) processGatewayAccountUnsub(accName string) {
 	// Just to indicate activity around "subscriptions" events.
 	c.in.subs++
+	// Receiving an A- on an inbound connection is a protocol violation.
+	if !c.gw.outbound {
+		c.Errorf("Received A- from gateway on inbound connection")
+		c.closeConnection(ProtocolViolation)
+		return
+	}
 	// This account may have an entry because of queue subs.
 	// If that's the case, we can reset the no-interest map,
 	// but not set the entry to nil.
@@ -1881,6 +1908,12 @@ func (c *client) processGatewayAccountUnsub(accName string) {
 func (c *client) processGatewayAccountSub(accName string) error {
 	// Just to indicate activity around "subscriptions" events.
 	c.in.subs++
+	// Receiving an A+ on an inbound connection is a protocol violation.
+	if !c.gw.outbound {
+		c.Errorf("Received A+ from gateway on inbound connection")
+		c.closeConnection(ProtocolViolation)
+		return nil
+	}
 	// If this account has an entry because of queue subs, we
 	// can't delete the entry.
 	remove := true
@@ -1927,7 +1960,7 @@ func (c *client) processGatewayRUnsub(arg []byte) error {
 	// If callUpdate is true, srv and sub will be not nil.
 	defer func() {
 		if callUpdate {
-			srv.updateInterestForAccountOnGateway(accName, sub, -1)
+			srv.updateInterestForAccountOnGateway(accName, sub, -1, c)
 		}
 	}()
 
@@ -2037,7 +2070,7 @@ func (c *client) processGatewayRSub(arg []byte) error {
 	// If callUpdate is true, srv and sub will be not nil.
 	defer func() {
 		if callUpdate {
-			srv.updateInterestForAccountOnGateway(string(accName), sub, 1)
+			srv.updateInterestForAccountOnGateway(string(accName), sub, 1, c)
 		}
 	}()
 
@@ -2409,11 +2442,11 @@ func (s *Server) gatewayUpdateSubInterest(accName string, sub *subscription, cha
 		if change < 0 {
 			return
 		}
-		entry = &sitally{n: change, q: sub.queue != nil}
+		entry = &sitally{n: int64(change), q: sub.queue != nil}
 		st[string(key)] = entry
 		first = true
 	} else {
-		entry.n += change
+		entry.n += int64(change)
 		if entry.n <= 0 {
 			delete(st, bytesToString(key))
 			last = true
@@ -2506,6 +2539,11 @@ var subPool = &sync.Pool{
 // regardless if it is a LEAF connection or not.
 // <Invoked from any client connection's readLoop>
 func (c *client) sendMsgToGateways(acc *Account, msg, subject, reply []byte, qgroups [][]byte, checkLeafQF bool) bool {
+	return c.sendMsgToGatewaysVia(acc, msg, subject, reply, qgroups, checkLeafQF, nil)
+}
+
+// sendMsgToGatewaysVia sends to all outbound gateways, or only to dst if set.
+func (c *client) sendMsgToGatewaysVia(acc *Account, msg, subject, reply []byte, qgroups [][]byte, checkLeafQF bool, dst *client) bool {
 	// We had some times when we were sending across a GW with no subject, and the other side would break
 	// due to parser error. These need to be fixed upstream but also double check here.
 	if len(subject) == 0 {
@@ -2520,7 +2558,9 @@ func (c *client) sendMsgToGateways(acc *Account, msg, subject, reply []byte, qgr
 	gw := srv.gateway
 	gw.RLock()
 	for i := 0; i < len(gw.outo); i++ {
-		gws = append(gws, gw.outo[i])
+		if dst == nil || gw.outo[i] == dst {
+			gws = append(gws, gw.outo[i])
+		}
 	}
 	thisClusterReplyPrefix := gw.replyPfx
 	gw.RUnlock()
@@ -2681,7 +2721,7 @@ func (c *client) sendMsgToGateways(acc *Account, msg, subject, reply []byte, qgr
 		sub.nm, sub.max = 0, 0
 		sub.client = gwc
 		sub.subject = subject
-		if c.deliverMsg(prodIsMQTT, sub, acc, subject, mreply, mh, dmsg, false) {
+		if c.deliverMsg(prodIsMQTT, sub, acc, subject, mreply, mh, dmsg, false, dontCheckSubClose) {
 			// We don't count internal deliveries so count only if sub.icb is nil
 			if sub.icb == nil {
 				dlvMsgs++
@@ -2746,6 +2786,16 @@ func (c *client) sendAccountUnsubToGateway(accName []byte) {
 	// Check if we have sent the A- or not.
 	c.mu.Lock()
 	e, sent := c.gw.insim[string(accName)]
+	// Once the account has left optimistic mode (interest-only, or switching
+	// to it), an A- would replace the remote's entry with nil: it then drops
+	// our RS+ and the switch-complete command, and after the next A+ it never
+	// sends on this account again. In interest-only mode a message we have
+	// no interest in crossed our last RS-; while switching, the remote may
+	// still be sending optimistically. Either way, dropping it is enough.
+	if e != nil && e.mode != Optimistic {
+		c.mu.Unlock()
+		return
+	}
 	if e != nil || !sent {
 		// Add a nil value to indicate that we have sent an A-
 		// so that we know to send A+ when needed.
@@ -3052,6 +3102,14 @@ func (c *client) processInboundGatewayMsg(msg []byte) {
 
 	// Mostly under testing scenarios.
 	if c.srv == nil {
+		return
+	}
+
+	// Messages are only expected on inbound connections. Receiving an RMSG
+	// on an outbound connection is a protocol violation.
+	if c.gw.outbound {
+		c.Errorf("Received RMSG from gateway on outbound connection")
+		c.closeConnection(ProtocolViolation)
 		return
 	}
 

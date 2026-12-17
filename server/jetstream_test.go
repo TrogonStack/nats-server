@@ -52,6 +52,93 @@ import (
 	"github.com/nats-io/nuid"
 )
 
+func TestJetStreamEncryptedWorkQueueWindowsStall(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows file sharing semantics")
+	}
+
+	opts := DefaultTestOptions
+	opts.Port = -1
+	opts.JetStream = true
+	opts.StoreDir = t.TempDir()
+	opts.JetStreamKey = "test-key"
+	opts.JetStreamCipher = AES
+	opts.SyncInterval = 5 * time.Millisecond
+	s := RunServer(&opts)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name: "WQ", Subjects: []string{"wq"},
+		Storage: nats.FileStorage, Retention: nats.WorkQueuePolicy,
+	})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("WQ", &nats.ConsumerConfig{
+		Durable: "C", AckPolicy: nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("wq", "C", nats.Bind("WQ", "C"))
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("WQ")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	for i := 0; i < 1000; i++ {
+		_, err = js.Publish("wq", []byte("message"), nats.AckWait(3*time.Second))
+		require_NoError(t, err)
+		msgs, err := sub.Fetch(1, nats.MaxWait(3*time.Second))
+		require_NoError(t, err)
+		require_Equal(t, len(msgs), 1)
+		// AckSync is the legacy client's double ACK (wait for the server's ACK).
+		require_NoError(t, msgs[0].AckSync(nats.AckWait(3*time.Second)))
+		fs.mu.RLock()
+		werr := fs.werr
+		fs.mu.RUnlock()
+		require_NoError(t, werr)
+	}
+}
+
+func TestJetStreamLameDuckGracePeriod(t *testing.T) {
+	o := DefaultOptions()
+	o.Cluster = ClusterOpts{}
+	o.JetStream = true
+	o.StoreDir = t.TempDir()
+	testSetLDMGracePeriod(o, 5*time.Second)
+	o.LameDuckDuration = 50 * time.Millisecond
+	s := RunServer(o)
+	defer s.Shutdown()
+
+	ldm := make(chan struct{}, 1)
+	nc, js := jsClientConnect(t, s, nats.NoReconnect(), nats.LameDuckModeHandler(func(_ *nats.Conn) {
+		ldm <- struct{}{}
+	}))
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		s.LameDuckShutdown()
+		close(done)
+	}()
+	select {
+	case <-ldm:
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not receive lame-duck INFO")
+	}
+
+	_, err = js.Publish("foo", []byte("during grace period"))
+	require_NoError(t, err)
+
+	s.Shutdown()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("lame-duck shutdown did not complete")
+	}
+}
+
 func TestJetStreamBasicNilConfig(t *testing.T) {
 	s := RunRandClientPortServer(t)
 	defer s.Shutdown()
@@ -2603,6 +2690,357 @@ func TestJetStreamWorkQueueTerminateDelivery(t *testing.T) {
 	}
 }
 
+func TestJetStreamAckAllTermDeletedPendingDoesNotAckBelow(t *testing.T) {
+	cases := []struct {
+		name    string
+		mconfig *StreamConfig
+	}{
+		{"MemoryStore", &StreamConfig{Name: "TERMALL", Subjects: []string{"n.>"}, Storage: MemoryStorage}},
+		{"FileStore", &StreamConfig{Name: "TERMALL", Subjects: []string{"n.>"}, Storage: FileStorage}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			mset, err := s.GlobalAccount().addStream(c.mconfig)
+			require_NoError(t, err)
+			defer mset.delete()
+
+			ackWait := 100 * time.Millisecond
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckAll, AckWait: ackWait})
+			require_NoError(t, err)
+			defer o.delete()
+
+			nc := clientConnectToServer(t, s)
+			defer nc.Close()
+
+			getMsg := func() *nats.Msg {
+				t.Helper()
+				m, err := nc.Request(o.requestNextMsgSubject(), nil, time.Second)
+				require_NoError(t, err)
+				return m
+			}
+
+			// First message is acked so the ack floor moves off zero.
+			sendStreamMsg(t, nc, "n.a", "m1")
+			getMsg().Respond(nil)
+			checkFor(t, time.Second, 10*time.Millisecond, func() error {
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				if o.asflr != 1 {
+					return fmt.Errorf("expected ack floor 1, got %d", o.asflr)
+				}
+				return nil
+			})
+
+			// Four more messages, the middle two share a subject that gets purged.
+			sendStreamMsg(t, nc, "n.a", "m2") // sseq 2
+			sendStreamMsg(t, nc, "n.x", "m3") // sseq 3
+			sendStreamMsg(t, nc, "n.x", "m4") // sseq 4
+			sendStreamMsg(t, nc, "n.b", "m5") // sseq 5
+
+			// Fetch all four but do not ack them.
+			for i := 0; i < 4; i++ {
+				getMsg()
+			}
+
+			// Deleting pending messages 3 and 4 terminates their delivery.
+			purged, err := mset.purge(&JSApiStreamPurgeRequest{Subject: "n.x"})
+			require_NoError(t, err)
+			require_Equal(t, purged, 2)
+
+			// The terminations must not drop message 2, which sits below them
+			// and was never acked.
+			checkFor(t, time.Second, 10*time.Millisecond, func() error {
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				if len(o.pending) != 2 {
+					return fmt.Errorf("expected 2 pending, got %d", len(o.pending))
+				}
+				return nil
+			})
+			o.mu.RLock()
+			_, ok2 := o.pending[2]
+			_, ok5 := o.pending[5]
+			adflr, asflr := o.adflr, o.asflr
+			o.mu.RUnlock()
+			if !ok2 || !ok5 {
+				t.Fatalf("expected pending messages 2 and 5, got 2=%v 5=%v", ok2, ok5)
+			}
+			if adflr != 1 || asflr != 1 {
+				t.Fatalf("termination of deleted pending messages moved ack floor to %d/%d, expected 1/1", adflr, asflr)
+			}
+
+			// Once ackWait lapses the survivors must be redelivered.
+			time.Sleep(3 * ackWait)
+			m := getMsg()
+			if sseq, _, _, _, _ := ackReplyInfo(m.Reply); sseq != 2 {
+				t.Fatalf("expected redelivery of message 2, got %d", sseq)
+			}
+			m = getMsg()
+			if sseq, _, _, _, _ := ackReplyInfo(m.Reply); sseq != 5 {
+				t.Fatalf("expected redelivery of message 5, got %d", sseq)
+			}
+		})
+	}
+}
+
+func TestJetStreamAckAllClientTermAcksBelow(t *testing.T) {
+	cases := []struct {
+		name    string
+		mconfig *StreamConfig
+	}{
+		{"MemoryStore", &StreamConfig{Name: "TERMCLIENT", Subjects: []string{"n.>"}, Storage: MemoryStorage}},
+		{"FileStore", &StreamConfig{Name: "TERMCLIENT", Subjects: []string{"n.>"}, Storage: FileStorage}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			mset, err := s.GlobalAccount().addStream(c.mconfig)
+			require_NoError(t, err)
+			defer mset.delete()
+
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckAll, AckWait: 100 * time.Millisecond})
+			require_NoError(t, err)
+			defer o.delete()
+
+			nc := clientConnectToServer(t, s)
+			defer nc.Close()
+
+			getMsg := func() *nats.Msg {
+				t.Helper()
+				m, err := nc.Request(o.requestNextMsgSubject(), nil, time.Second)
+				require_NoError(t, err)
+				return m
+			}
+
+			sendStreamMsg(t, nc, "n.a", "m1")
+			sendStreamMsg(t, nc, "n.a", "m2")
+			sendStreamMsg(t, nc, "n.a", "m3")
+
+			// Fetch all three, then terminate the last one from the client.
+			getMsg()
+			getMsg()
+			m := getMsg()
+			m.Respond(AckTerm)
+
+			// A client-initiated term keeps its long-standing behavior: under
+			// AckAll it works like an ack, so the messages below it are acked
+			// too and nothing is redelivered.
+			checkFor(t, time.Second, 10*time.Millisecond, func() error {
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				if len(o.pending) != 0 {
+					return fmt.Errorf("expected no pending, got %d", len(o.pending))
+				}
+				if o.asflr != 3 {
+					return fmt.Errorf("expected ack floor 3, got %d", o.asflr)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+func TestJetStreamAckAllTermDeletedPendingViaStoreRemoveDoesNotAckBelow(t *testing.T) {
+	cases := []struct {
+		name    string
+		mconfig *StreamConfig
+	}{
+		{"MemoryStore", &StreamConfig{Name: "TERMRM", Subjects: []string{"n.>"}, Storage: MemoryStorage}},
+		{"FileStore", &StreamConfig{Name: "TERMRM", Subjects: []string{"n.>"}, Storage: FileStorage}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			mset, err := s.GlobalAccount().addStream(c.mconfig)
+			require_NoError(t, err)
+			defer mset.delete()
+
+			ackWait := 100 * time.Millisecond
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckAll, AckWait: ackWait})
+			require_NoError(t, err)
+			defer o.delete()
+
+			nc := clientConnectToServer(t, s)
+			defer nc.Close()
+
+			getMsg := func() *nats.Msg {
+				t.Helper()
+				m, err := nc.Request(o.requestNextMsgSubject(), nil, time.Second)
+				require_NoError(t, err)
+				return m
+			}
+
+			// First message is acked so the ack floor moves off zero.
+			sendStreamMsg(t, nc, "n.a", "m1")
+			getMsg().Respond(nil)
+			checkFor(t, time.Second, 10*time.Millisecond, func() error {
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				if o.asflr != 1 {
+					return fmt.Errorf("expected ack floor 1, got %d", o.asflr)
+				}
+				return nil
+			})
+
+			sendStreamMsg(t, nc, "n.a", "m2") // sseq 2
+			sendStreamMsg(t, nc, "n.a", "m3") // sseq 3
+			sendStreamMsg(t, nc, "n.a", "m4") // sseq 4
+			sendStreamMsg(t, nc, "n.a", "m5") // sseq 5
+
+			// Fetch all four but do not ack them.
+			for i := 0; i < 4; i++ {
+				getMsg()
+			}
+
+			// Deleting pending message 4 terminates its delivery through
+			// decStreamPending. This must not drop messages 2 and 3, which sit
+			// below it and were never acked.
+			deleted, err := mset.deleteMsg(4)
+			require_NoError(t, err)
+			require_True(t, deleted)
+
+			checkFor(t, time.Second, 10*time.Millisecond, func() error {
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				if len(o.pending) != 3 {
+					return fmt.Errorf("expected 3 pending, got %d", len(o.pending))
+				}
+				return nil
+			})
+			o.mu.RLock()
+			_, ok2 := o.pending[2]
+			_, ok3 := o.pending[3]
+			_, ok5 := o.pending[5]
+			adflr, asflr := o.adflr, o.asflr
+			o.mu.RUnlock()
+			if !ok2 || !ok3 || !ok5 {
+				t.Fatalf("expected pending messages 2, 3 and 5, got 2=%v 3=%v 5=%v", ok2, ok3, ok5)
+			}
+			if adflr != 1 || asflr != 1 {
+				t.Fatalf("termination of deleted pending message moved ack floor to %d/%d, expected 1/1", adflr, asflr)
+			}
+
+			// Once ackWait lapses the survivors must be redelivered.
+			for _, want := range []uint64{2, 3, 5} {
+				m := getMsg()
+				if sseq, _, _, _, _ := ackReplyInfo(m.Reply); sseq != want {
+					t.Fatalf("expected redelivery of message %d, got %d", want, sseq)
+				}
+			}
+		})
+	}
+}
+
+func TestJetStreamAckAllRedeliveryOfDeletedMsgDoesNotAckBelow(t *testing.T) {
+	cases := []struct {
+		name    string
+		mconfig *StreamConfig
+	}{
+		{"MemoryStore", &StreamConfig{Name: "TERMREDL", Subjects: []string{"n.>"}, Storage: MemoryStorage}},
+		{"FileStore", &StreamConfig{Name: "TERMREDL", Subjects: []string{"n.>"}, Storage: FileStorage}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			mset, err := s.GlobalAccount().addStream(c.mconfig)
+			require_NoError(t, err)
+			defer mset.delete()
+
+			ackWait := 100 * time.Millisecond
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckAll, AckWait: ackWait})
+			require_NoError(t, err)
+			defer o.delete()
+
+			nc := clientConnectToServer(t, s)
+			defer nc.Close()
+
+			getMsg := func() *nats.Msg {
+				t.Helper()
+				m, err := nc.Request(o.requestNextMsgSubject(), nil, time.Second)
+				require_NoError(t, err)
+				return m
+			}
+
+			// First message is acked so the ack floor moves off zero.
+			sendStreamMsg(t, nc, "n.a", "m1")
+			getMsg().Respond(nil)
+			checkFor(t, time.Second, 10*time.Millisecond, func() error {
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				if o.asflr != 1 {
+					return fmt.Errorf("expected ack floor 1, got %d", o.asflr)
+				}
+				return nil
+			})
+
+			sendStreamMsg(t, nc, "n.a", "m2") // sseq 2
+			sendStreamMsg(t, nc, "n.a", "m3") // sseq 3
+			sendStreamMsg(t, nc, "n.a", "m4") // sseq 4
+
+			// Fetch all three but do not ack them.
+			for i := 0; i < 3; i++ {
+				getMsg()
+			}
+
+			// Wait for all three to be queued for redelivery.
+			checkFor(t, time.Second, 10*time.Millisecond, func() error {
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				if len(o.rdq) != 3 {
+					return fmt.Errorf("expected 3 queued for redelivery, got %d", len(o.rdq))
+				}
+				return nil
+			})
+
+			// Remove message 3 while it is still pending and queued for
+			// redelivery, simulating a missed decStreamPending signal (e.g. a
+			// leader change). The next pull redelivers 2, then hits the gap at
+			// 3 in getNextMsg and must terminate only that sequence.
+			mset.store.RegisterStorageUpdates(nil)
+			_, err = mset.store.RemoveMsg(3)
+			require_NoError(t, err)
+			mset.store.RegisterStorageUpdates(mset.storeUpdates)
+
+			// 2 redelivers, the same pull then walks past the gap and returns 4.
+			if m := getMsg(); m == nil {
+				t.Fatalf("expected redelivery of message 2")
+			} else if sseq, _, _, _, _ := ackReplyInfo(m.Reply); sseq != 2 {
+				t.Fatalf("expected redelivery of message 2, got %d", sseq)
+			}
+			if m := getMsg(); m == nil {
+				t.Fatalf("expected redelivery of message 4")
+			} else if sseq, _, _, _, _ := ackReplyInfo(m.Reply); sseq != 4 {
+				t.Fatalf("expected redelivery of message 4, got %d", sseq)
+			}
+
+			o.mu.RLock()
+			_, ok2 := o.pending[2]
+			_, ok3 := o.pending[3]
+			_, ok4 := o.pending[4]
+			adflr, asflr := o.adflr, o.asflr
+			o.mu.RUnlock()
+			if ok3 {
+				t.Fatalf("expected message 3 to be terminated and removed from pending")
+			}
+			if !ok2 || !ok4 {
+				t.Fatalf("expected pending messages 2 and 4, got 2=%v 4=%v", ok2, ok4)
+			}
+			if adflr != 1 || asflr != 1 {
+				t.Fatalf("termination of deleted pending message moved ack floor to %d/%d, expected 1/1", adflr, asflr)
+			}
+		})
+	}
+}
+
 func TestJetStreamAckNext(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
@@ -2997,6 +3435,149 @@ func TestJetStreamRestoreLastMsgIDPastDedupeWindow(t *testing.T) {
 	require_Equal(t, pa.Sequence, 2)
 }
 
+func TestJetStreamRestoreV2RebuildsDedupeState(t *testing.T) {
+	for _, storage := range []nats.StorageType{nats.MemoryStorage, nats.FileStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:       "TEST",
+				Subjects:   []string{"foo"},
+				Storage:    storage,
+				Duplicates: 2 * time.Minute,
+			})
+			require_NoError(t, err)
+
+			pa, err := js.Publish("foo", nil, nats.MsgId("id1"))
+			require_NoError(t, err)
+			require_Equal(t, pa.Sequence, 1)
+
+			mset, err := s.GlobalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			sc, ss, snapshot := performStreamBackup(t, nc, "TEST")
+			require_NoError(t, mset.delete())
+			require_True(t, performStreamRestore(t, nc, sc, ss, snapshot))
+
+			pa, err = js.Publish("foo", nil, nats.MsgId("id1"))
+			require_NoError(t, err)
+			require_True(t, pa.Duplicate)
+			require_Equal(t, pa.Sequence, 1)
+
+			msg := nats.NewMsg("foo")
+			msg.Header.Set(JSExpectedLastMsgId, "id1")
+			pa, err = js.PublishMsg(msg)
+			require_NoError(t, err)
+			require_Equal(t, pa.Sequence, 2)
+		})
+	}
+}
+
+func TestJetStreamRebuildDedupeSkipsLargeGap(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	// Only the filestore can jump over a gap, the memstore still scans it.
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:       "TEST",
+		Subjects:   []string{"foo"},
+		Storage:    nats.FileStorage,
+		Duplicates: time.Minute,
+	})
+	require_NoError(t, err)
+
+	_, err = js.Publish("foo", nil, nats.MsgId("A"))
+	require_NoError(t, err)
+
+	const gap = 500_000_000
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	mset.mu.Lock()
+	err = mset.store.SkipMsgs(2, gap)
+	mset.lseq = gap + 1
+	mset.mu.Unlock()
+	require_NoError(t, err)
+
+	pa, err := js.Publish("foo", nil, nats.MsgId("B"))
+	require_NoError(t, err)
+	require_Equal(t, pa.Sequence, gap+2)
+
+	mset.mu.Lock()
+	mset.ddMu.Lock()
+	if mset.ddtmr != nil {
+		mset.ddtmr.Stop()
+		mset.ddtmr = nil
+	}
+	mset.ddmap, mset.ddarr, mset.ddindex = nil, nil, 0
+	start := time.Now()
+	mset.rebuildDedupe()
+	elapsed := time.Since(start)
+	ddarr := mset.ddarr
+	mset.ddMu.Unlock()
+	mset.mu.Unlock()
+
+	// Loading every skipped sequence takes seconds, jumping over them is instant.
+	require_LessThan(t, elapsed, time.Second)
+	require_Len(t, len(ddarr), 2)
+	require_Equal(t, ddarr[0].seq, 1)
+	require_Equal(t, ddarr[1].seq, gap+2)
+}
+
+func TestJetStreamRebuildDedupeKeepsOriginalWindow(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	const window = time.Second
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:       "TEST",
+		Subjects:   []string{"foo"},
+		Storage:    nats.FileStorage,
+		Duplicates: window,
+	})
+	require_NoError(t, err)
+
+	_, err = js.Publish("foo", nil, nats.MsgId("A"))
+	require_NoError(t, err)
+	expires := time.Now().Add(window)
+
+	// Restarting halfway through the window rebuilds the dedupe state.
+	time.Sleep(window / 2)
+	sd := s.JetStreamConfig().StoreDir
+	nc.Close()
+	s.Shutdown()
+	s.WaitForShutdown()
+	s = RunJetStreamServerOnPort(-1, sd)
+	defer s.Shutdown()
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	// The restart must have rebuilt the entry, otherwise there's nothing to expire.
+	require_Equal(t, mset.numMsgIds(), 1)
+	// The entry must expire at its original deadline, not a full window after the restart.
+	checkFor(t, time.Until(expires)+window/4, 10*time.Millisecond, func() error {
+		if n := mset.numMsgIds(); n != 0 {
+			return fmt.Errorf("expected no msg ids, got %d", n)
+		}
+		return nil
+	})
+
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+	pa, err := js.Publish("foo", nil, nats.MsgId("A"))
+	require_NoError(t, err)
+	require_False(t, pa.Duplicate)
+	require_Equal(t, pa.Sequence, 2)
+}
+
 func TestJetStreamRedeliveryAfterServerRestart(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
@@ -3138,13 +3719,15 @@ func TestJetStreamUsageReservationNegativeMaxBytes(t *testing.T) {
 
 		validateReserved := func(total uint64) {
 			t.Helper()
+			// The un-tiered account limit counts every replica, a single server only its own.
+			accTotal := total * uint64(replicas)
 			checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
 				stats := acc.JetStreamUsage()
-				if stats.ReservedMemory != total {
-					return fmt.Errorf("acc stats: expected %d, got %d", total, stats.ReservedMemory)
+				if stats.ReservedMemory != accTotal {
+					return fmt.Errorf("acc stats: expected %d, got %d", accTotal, stats.ReservedMemory)
 				}
-				if stats.ReservedStore != total {
-					return fmt.Errorf("acc stats: expected %d, got %d", total, stats.ReservedStore)
+				if stats.ReservedStore != accTotal {
+					return fmt.Errorf("acc stats: expected %d, got %d", accTotal, stats.ReservedStore)
 				}
 				jstats := s.getJetStream().usageStats()
 				if jstats.ReservedMemory != total {
@@ -7847,6 +8430,10 @@ func TestJetStreamFileStreamCreatedTimePreservedAfterRestartAndUpdate(t *testing
 	s.Shutdown()
 	time.Sleep(10 * time.Millisecond)
 
+	// A staged meta.inf that meta.sum wasn't written for must be discarded.
+	metafile := filepath.Join(sd, globalAccountName, streamsDir, "TEST", JetStreamMetaFile)
+	require_NoError(t, os.WriteFile(metafile+metaTmpSuffix, []byte("{}"), defaultFilePerms))
+
 	s = RunJetStreamServerOnPort(-1, sd)
 	nc, js = jsClientConnect(t, s)
 	si, err = js.StreamInfo("TEST")
@@ -7854,13 +8441,21 @@ func TestJetStreamFileStreamCreatedTimePreservedAfterRestartAndUpdate(t *testing
 	if !si.Created.Equal(created) {
 		t.Fatalf("Expected created time %v after restart, got %v", created, si.Created)
 	}
+	_, err = os.Stat(metafile + metaTmpSuffix)
+	require_True(t, os.IsNotExist(err))
 
+	meta, err := os.ReadFile(metafile)
+	require_NoError(t, err)
 	cfg := si.Config
 	cfg.MaxMsgs = 1
 	_, err = js.UpdateStream(&cfg)
 	require_NoError(t, err)
 	nc.Close()
 	s.Shutdown()
+
+	// A staged meta.inf that meta.sum was written for must be finished.
+	require_NoError(t, os.Rename(metafile, metafile+metaTmpSuffix))
+	require_NoError(t, os.WriteFile(metafile, meta, defaultFilePerms))
 
 	s = RunJetStreamServerOnPort(-1, sd)
 	nc, js = jsClientConnect(t, s)
@@ -7869,6 +8464,7 @@ func TestJetStreamFileStreamCreatedTimePreservedAfterRestartAndUpdate(t *testing
 	if !si.Created.Equal(created) {
 		t.Fatalf("Expected created time %v after restart and update, got %v", created, si.Created)
 	}
+	require_Equal(t, si.Config.MaxMsgs, 1)
 }
 
 func TestJetStreamFileConsumerCreatedTimePreservedAfterRestartAndUpdate(t *testing.T) {
@@ -7902,12 +8498,19 @@ func TestJetStreamFileConsumerCreatedTimePreservedAfterRestartAndUpdate(t *testi
 		t.Fatalf("Expected created time %v after restart, got %v", created, ci.Created)
 	}
 
+	metafile := filepath.Join(sd, globalAccountName, streamsDir, "TEST", consumerDir, "DUR", JetStreamMetaFile)
+	meta, err := os.ReadFile(metafile)
+	require_NoError(t, err)
 	cfg := ci.Config
 	cfg.AckWait = 45 * time.Second
 	_, err = js.UpdateConsumer("TEST", &cfg)
 	require_NoError(t, err)
 	nc.Close()
 	s.Shutdown()
+
+	// A staged meta.inf that meta.sum was written for must be finished.
+	require_NoError(t, os.Rename(metafile, metafile+metaTmpSuffix))
+	require_NoError(t, os.WriteFile(metafile, meta, defaultFilePerms))
 
 	s = RunJetStreamServerOnPort(-1, sd)
 	nc, js = jsClientConnect(t, s)
@@ -7916,6 +8519,87 @@ func TestJetStreamFileConsumerCreatedTimePreservedAfterRestartAndUpdate(t *testi
 	if !ci.Created.Equal(created) {
 		t.Fatalf("Expected created time %v after restart and update, got %v", created, ci.Created)
 	}
+	require_Equal(t, ci.Config.AckWait, 45*time.Second)
+	nc.Close()
+	s.Shutdown()
+
+	// A consumer whose meta.sum doesn't match must not be recovered.
+	metasum := filepath.Join(filepath.Dir(metafile), JetStreamMetaFileSum)
+	require_NoError(t, os.WriteFile(metasum, []byte("bad"), defaultFilePerms))
+
+	s = RunJetStreamServerOnPort(-1, sd)
+	nc, js = jsClientConnect(t, s)
+	_, err = js.ConsumerInfo("TEST", "DUR")
+	require_Error(t, err, nats.ErrConsumerNotFound)
+}
+
+func TestJetStreamEncryptedStagedMetaKeyRecovery(t *testing.T) {
+	storeDir := t.TempDir()
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		jetstream: {key: "s3cr3t!!", store_dir: '%s'}
+	`, storeDir)))
+
+	s, _ := RunServerWithConfig(conf)
+	defer func() { s.Shutdown() }()
+	nc, js := jsClientConnect(t, s)
+	defer func() { nc.Close() }()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "DUR", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+
+	sdir := filepath.Join(storeDir, JetStreamStoreDir, globalAccountName, streamsDir, "TEST")
+	odir := filepath.Join(sdir, consumerDir, "DUR")
+	bogusKey := make([]byte, minMetaKeySize)
+	_, err = crand.Read(bogusKey)
+	require_NoError(t, err)
+
+	restartAndCheck := func() {
+		t.Helper()
+		nc.Close()
+		s.Shutdown()
+		s.WaitForShutdown()
+		s, _ = RunServerWithConfig(conf)
+		nc, js = jsClientConnect(t, s)
+		si, err := js.StreamInfo("TEST")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, 1)
+		_, err = js.ConsumerInfo("TEST", "DUR")
+		require_NoError(t, err)
+		for _, dir := range []string{sdir, odir} {
+			for _, f := range []string{JetStreamMetaFile, JetStreamMetaFileKey} {
+				_, err = os.Stat(filepath.Join(dir, f+metaTmpSuffix))
+				require_True(t, os.IsNotExist(err))
+			}
+		}
+	}
+
+	// A staged meta.key that meta.sum wasn't written for must be discarded.
+	nc.Close()
+	s.Shutdown()
+	s.WaitForShutdown()
+	require_NoError(t, os.WriteFile(filepath.Join(sdir, JetStreamMetaFileKey+metaTmpSuffix), bogusKey, defaultFilePerms))
+	require_NoError(t, os.WriteFile(filepath.Join(sdir, JetStreamMetaFile+metaTmpSuffix), []byte("{}"), defaultFilePerms))
+	require_NoError(t, os.WriteFile(filepath.Join(odir, JetStreamMetaFileKey+metaTmpSuffix), bogusKey, defaultFilePerms))
+	restartAndCheck()
+
+	// A staged meta.key that meta.sum was written for must be finished, before its meta.inf.
+	nc.Close()
+	s.Shutdown()
+	s.WaitForShutdown()
+	for _, dir := range []string{sdir, odir} {
+		for _, f := range []string{JetStreamMetaFile, JetStreamMetaFileKey} {
+			fn := filepath.Join(dir, f)
+			require_NoError(t, os.Rename(fn, fn+metaTmpSuffix))
+		}
+		require_NoError(t, os.WriteFile(filepath.Join(dir, JetStreamMetaFileKey), bogusKey, defaultFilePerms))
+		require_NoError(t, os.WriteFile(filepath.Join(dir, JetStreamMetaFile), []byte("{}"), defaultFilePerms))
+	}
+	restartAndCheck()
 }
 
 func TestJetStreamDeleteMsg(t *testing.T) {
@@ -8277,15 +8961,13 @@ func TestJetStreamMsgHeaders(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Unexpected error getting stored message: %v", err)
 			}
-			// Calculate the []byte version of the headers.
-			var b bytes.Buffer
-			b.WriteString("NATS/1.0\r\n")
-			http.Header(m.Header).Write(&b)
-			b.WriteString("\r\n")
-			hdr := b.Bytes()
-
-			if !bytes.Equal(sm.Header, hdr) {
-				t.Fatalf("Message headers do not match, %q vs %q", hdr, sm.Header)
+			// Compare decoded headers since their wire order is unspecified.
+			hdr, err := nats.DecodeHeadersMsg(sm.Header)
+			if err != nil {
+				t.Fatalf("Error decoding stored headers: %v", err)
+			}
+			if !reflect.DeepEqual(hdr, m.Header) {
+				t.Fatalf("Message headers do not match, %v vs %v", m.Header, hdr)
 			}
 			if !bytes.Equal(sm.Data, m.Data) {
 				t.Fatalf("Message data do not match, %q vs %q", m.Data, sm.Data)
@@ -11415,6 +12097,10 @@ func TestJetStreamServerDomainBadConfig(t *testing.T) {
 	shouldFail(".CORE")
 	shouldFail("C.*.O. RE")
 	shouldFail("C.ORE")
+	// Can't be told apart from other JetStream subjects.
+	for _, domain := range []string{"ACK", "FC", "SNAPSHOT", "EVENT"} {
+		shouldFail(domain)
+	}
 }
 
 func TestJetStreamServerDomainConfig(t *testing.T) {
@@ -12427,11 +13113,11 @@ func TestJetStreamDisabledLimitsEnforcementJWT(t *testing.T) {
 		}
 	}
 	// create system account
-	sysKp, _ := nkeys.CreateAccount()
+	sysKp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	sysPub, _ := sysKp.PublicKey()
 	// limits to apply and check
 	limits1 := jwt.JetStreamLimits{MemoryStorage: 1024, DiskStorage: 0, Streams: 1, Consumer: 2}
-	akp, _ := nkeys.CreateAccount()
+	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, oKp.Algorithm())
 	aPub, _ := akp.PublicKey()
 	claim := jwt.NewAccountClaims(aPub)
 	claim.Limits.JetStreamLimits = limits1
@@ -12757,6 +13443,110 @@ func TestJetStreamMemoryCorruption(t *testing.T) {
 		t.Fatal(e)
 	case <-time.After(250 * time.Millisecond):
 		// OK
+	}
+}
+
+func TestJetStreamRecoverStreamErrorPreservesData(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	acc := s.GlobalAccount()
+	storeDir := filepath.Join(s.JetStreamConfig().StoreDir, globalAccountName, streamsDir, "TEST")
+	cfg := StreamConfig{Name: "TEST", Storage: FileStorage, Subjects: []string{"foo"}, MaxBytes: 1024}
+	fs, err := newFileStore(FileStoreConfig{StoreDir: storeDir, BlockSize: 64}, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+	for seq := uint64(1); seq <= 2; seq++ {
+		require_NoError(t, fs.StoreRawMsg("foo", nil, bytes.Repeat([]byte("A"), 64), seq, time.Now().Add(-time.Hour).UnixNano(), 0, false))
+	}
+	require_Equal(t, fs.numMsgBlocks(), 2)
+	blockPath := fs.getFirstBlock().mfn
+	lastBlockPath := fs.lmb.mfn
+	require_NoError(t, fs.Stop())
+
+	original, err := os.ReadFile(blockPath)
+	require_NoError(t, err)
+	lastBlock, err := os.ReadFile(lastBlockPath)
+	require_NoError(t, err)
+	meta := CompressionInfo{Algorithm: S2Compression, OriginalSize: uint64(len(original))}
+	corrupt := meta.MarshalMetadata()
+	require_NoError(t, os.WriteFile(blockPath, corrupt, defaultFilePerms))
+
+	cfg.MaxAge = time.Minute
+	for _, test := range []struct {
+		name string
+		add  func(*StreamConfig) (*stream, error)
+	}{
+		{"Recover", acc.recoverStream},
+		{"Create", acc.addStream},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mset, err := test.add(&cfg)
+			require_Error(t, err, errors.New("compressed buffer is too short"))
+			require_True(t, mset == nil)
+			for path, expected := range map[string][]byte{blockPath: corrupt, lastBlockPath: lastBlock} {
+				actual, err := os.ReadFile(path)
+				require_NoError(t, err)
+				require_True(t, bytes.Equal(actual, expected))
+			}
+			_, reserved, err := s.JetStreamReservedResources()
+			require_NoError(t, err)
+			require_Equal(t, reserved, 0)
+			_, err = acc.lookupStream("TEST")
+			require_Error(t, err)
+			_, registered := s.ipQueues.Load("[ACC:$G] stream 'TEST' messages")
+			require_False(t, registered)
+		})
+	}
+
+	require_NoError(t, os.WriteFile(blockPath, original, defaultFilePerms))
+	cfg.MaxAge = 0
+	mset, err := acc.recoverStream(&cfg)
+	require_NoError(t, err)
+	require_Equal(t, mset.state().Msgs, 2)
+	require_NoError(t, mset.delete())
+	_, err = os.Stat(storeDir)
+	require_True(t, os.IsNotExist(err))
+}
+
+func TestJetStreamCreateStreamStoreErrorCleanup(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Existing=%t", existing), func(t *testing.T) {
+			opts := DefaultTestOptions
+			opts.Port = -1
+			opts.JetStream = true
+			opts.StoreDir = t.TempDir()
+			// Fail encryption setup after the file store creates its directories.
+			opts.JetStreamKey = "test-key"
+			opts.JetStreamCipher = NoCipher
+			s := RunServer(&opts)
+			defer s.Shutdown()
+
+			storeDir := filepath.Join(s.JetStreamConfig().StoreDir, globalAccountName, streamsDir, "TEST")
+			marker := filepath.Join(storeDir, "existing")
+			if existing {
+				require_NoError(t, os.MkdirAll(storeDir, defaultDirPerms))
+				require_NoError(t, os.WriteFile(marker, []byte("keep"), defaultFilePerms))
+			}
+			acc := s.GlobalAccount()
+			mset, err := acc.addStream(&StreamConfig{Name: "TEST", Storage: FileStorage, MaxBytes: 1024})
+			require_Error(t, err, errUnknownCipher)
+			require_True(t, mset == nil)
+			if existing {
+				data, err := os.ReadFile(marker)
+				require_NoError(t, err)
+				require_Equal(t, string(data), "keep")
+			} else {
+				_, err := os.Stat(storeDir)
+				require_True(t, os.IsNotExist(err))
+			}
+			_, reserved, err := s.JetStreamReservedResources()
+			require_NoError(t, err)
+			require_Equal(t, reserved, 0)
+			_, err = acc.lookupStream("TEST")
+			require_Error(t, err)
+			_, registered := s.ipQueues.Load("[ACC:$G] stream 'TEST' messages")
+			require_False(t, registered)
+		})
 	}
 }
 
@@ -15187,6 +15977,92 @@ func TestJetStreamStreamRepublishHeadersOnly(t *testing.T) {
 	}
 }
 
+// RePublish only needs the sequence of a subject's previous message to fill in
+// Nats-Last-Sequence. When that message's block still has its per-subject state
+// but its message cache has expired, the lookup shouldn't read the block from disk.
+func TestJetStreamStreamRepublishLastSequenceSkipsBlockLoad(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	addStream(t, nc, &StreamConfig{
+		Name:     "TEST",
+		Storage:  FileStorage,
+		Subjects: []string{"foo.>"},
+		// A small MaxBytes gives the minimum block size, so a few messages fill a block.
+		MaxBytes: 100 * 1024,
+		RePublish: &RePublish{
+			Source:      "foo.>",
+			Destination: "rp.>",
+			HeadersOnly: true,
+		},
+	})
+
+	_, err := js.Publish("foo.a", nil)
+	require_NoError(t, err)
+	_, err = js.Publish("foo.b", nil)
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	fill := bytes.Repeat([]byte("Z"), 1024)
+	for fs.numMsgBlocks() < 2 {
+		_, err = js.Publish("foo.fill", fill)
+		require_NoError(t, err)
+	}
+
+	// Restart so the first block has no recent writes, which keep its cache from expiring.
+	sd := s.JetStreamConfig().StoreDir
+	nc.Close()
+	s.Shutdown()
+	s = RunJetStreamServerOnPort(-1, sd)
+	defer s.Shutdown()
+
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+	sub, err := nc.SubscribeSync("rp.>")
+	require_NoError(t, err)
+	require_NoError(t, nc.Flush())
+
+	mset, err = s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	fs = mset.store.(*fileStore)
+	fs.mu.RLock()
+	mb, mb2 := fs.blks[0], fs.selectMsgBlock(2)
+	fs.mu.RUnlock()
+	require_True(t, mb == mb2)
+
+	// A lookup in the first block makes sure its per-subject state is loaded.
+	_, err = js.Publish("foo.a", nil)
+	require_NoError(t, err)
+	m, err := sub.NextMsg(time.Second)
+	require_NoError(t, err)
+	require_Equal(t, m.Header.Get(JSLastSequence), "1")
+
+	// Expire the message cache as 10s without reads would. The per-subject state stays.
+	mb.tryForceExpireCache()
+	mb.mu.Lock()
+	fssLoaded, cacheLoaded, loads := mb.fss != nil, !mb.cacheNotLoaded(), mb.cloads
+	mb.mu.Unlock()
+	require_True(t, fssLoaded)
+	require_False(t, cacheLoaded)
+
+	// foo.b's previous message is also in the first block.
+	_, err = js.Publish("foo.b", nil)
+	require_NoError(t, err)
+	m, err = sub.NextMsg(time.Second)
+	require_NoError(t, err)
+	require_Equal(t, m.Header.Get(JSLastSequence), "2")
+
+	mb.mu.RLock()
+	after := mb.cloads
+	mb.mu.RUnlock()
+	require_Equal(t, after, loads)
+}
+
 func TestJetStreamMsgGetNoAdvisory(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
@@ -16399,70 +17275,74 @@ func TestJetStreamAccountPurge(t *testing.T) {
 // For issue https://github.com/nats-io/nats-server/issues/3612
 // Do auto cleanup.
 func TestJetStreamDanglingMessageAutoCleanup(t *testing.T) {
-	s := RunBasicJetStreamServer(t)
-	defer s.Shutdown()
+	for _, rp := range []nats.RetentionPolicy{nats.InterestPolicy, nats.WorkQueuePolicy} {
+		t.Run(rp.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
 
-	// Client for API requests.
-	nc, js := jsClientConnect(t, s)
-	defer nc.Close()
+			// Client for API requests.
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
 
-	_, err := js.AddStream(&nats.StreamConfig{
-		Name:      "TEST",
-		Subjects:  []string{"foo"},
-		Retention: nats.InterestPolicy,
-	})
-	require_NoError(t, err)
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:      "TEST",
+				Subjects:  []string{"foo"},
+				Retention: rp,
+			})
+			require_NoError(t, err)
 
-	sub, err := js.PullSubscribe("foo", "dlc", nats.MaxAckPending(10))
-	require_NoError(t, err)
+			sub, err := js.PullSubscribe("foo", "dlc", nats.MaxAckPending(10))
+			require_NoError(t, err)
 
-	// Send 100 msgs
-	n := 100
-	for i := 0; i < n; i++ {
-		sendStreamMsg(t, nc, "foo", "msg")
-	}
+			// Send 100 msgs
+			n := 100
+			for i := 0; i < n; i++ {
+				sendStreamMsg(t, nc, "foo", "msg")
+			}
 
-	// Grab and ack 10 messages.
-	for _, m := range fetchMsgs(t, sub, 10, time.Second) {
-		m.AckSync()
-	}
+			// Grab and ack 10 messages.
+			for _, m := range fetchMsgs(t, sub, 10, time.Second) {
+				m.AckSync()
+			}
 
-	ci, err := sub.ConsumerInfo()
-	require_NoError(t, err)
-	require_True(t, ci.AckFloor.Stream == 10)
+			ci, err := sub.ConsumerInfo()
+			require_NoError(t, err)
+			require_True(t, ci.AckFloor.Stream == 10)
 
-	// Stop current
-	sd := s.JetStreamConfig().StoreDir
-	s.Shutdown()
+			// Stop current
+			sd := s.JetStreamConfig().StoreDir
+			s.Shutdown()
 
-	// We will hand move the ackfloor to simulate dangling message condition.
-	cstore := filepath.Join(sd, "$G", "streams", "TEST", "obs", "dlc", "o.dat")
+			// We will hand move the ackfloor to simulate dangling message condition.
+			cstore := filepath.Join(sd, "$G", "streams", "TEST", "obs", "dlc", "o.dat")
 
-	buf, err := os.ReadFile(cstore)
-	require_NoError(t, err)
+			buf, err := os.ReadFile(cstore)
+			require_NoError(t, err)
 
-	state, err := decodeConsumerState(buf)
-	require_NoError(t, err)
+			state, err := decodeConsumerState(buf)
+			require_NoError(t, err)
 
-	// Update from 10 for delivered and ack to 90.
-	state.Delivered.Stream, state.Delivered.Consumer = 90, 90
-	state.AckFloor.Stream, state.AckFloor.Consumer = 90, 90
+			// Update from 10 for delivered and ack to 90.
+			state.Delivered.Stream, state.Delivered.Consumer = 90, 90
+			state.AckFloor.Stream, state.AckFloor.Consumer = 90, 90
 
-	err = os.WriteFile(cstore, encodeConsumerState(state), defaultFilePerms)
-	require_NoError(t, err)
+			err = os.WriteFile(cstore, encodeConsumerState(state), defaultFilePerms)
+			require_NoError(t, err)
 
-	// Restart.
-	s = RunJetStreamServerOnPort(-1, sd)
-	defer s.Shutdown()
+			// Restart.
+			s = RunJetStreamServerOnPort(-1, sd)
+			defer s.Shutdown()
 
-	nc, js = jsClientConnect(t, s)
-	defer nc.Close()
+			nc, js = jsClientConnect(t, s)
+			defer nc.Close()
 
-	si, err := js.StreamInfo("TEST")
-	require_NoError(t, err)
+			si, err := js.StreamInfo("TEST")
+			require_NoError(t, err)
 
-	if si.State.Msgs != 10 {
-		t.Fatalf("Expected auto-cleanup to have worked but got %d msgs vs 10", si.State.Msgs)
+			if si.State.Msgs != 10 {
+				t.Fatalf("Expected auto-cleanup to have worked but got %d msgs vs 10", si.State.Msgs)
+			}
+		})
 	}
 }
 
@@ -17931,7 +18811,7 @@ func TestJetStreamUsageSyncDeadlock(t *testing.T) {
 	jsa.usageMu.Lock()
 	st, ok := jsa.usage[_EMPTY_]
 	require_True(t, ok)
-	st.local.store = -1000
+	st.local.store.Store(-1000)
 	jsa.usageMu.Unlock()
 
 	sendStreamMsg(t, nc, "foo", "hello")
@@ -18318,6 +19198,117 @@ func TestJetStreamDirectGetBatch(t *testing.T) {
 
 }
 
+func TestJetStreamConcurrentReloadStreamOptions(t *testing.T) {
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		jetstream: {
+			store_dir: %q
+			max_buffered_msgs: 16
+			max_buffered_size: 1MB
+		}
+	`, t.TempDir()))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:        "TEST",
+		Subjects:    []string{"foo.*"},
+		Storage:     nats.MemoryStorage,
+		AllowDirect: true,
+	})
+	require_NoError(t, err)
+	_, err = js.Publish("foo.first", []byte("first"))
+	require_NoError(t, err)
+	_, err = js.Publish("foo.second", []byte("second"))
+	require_NoError(t, err)
+
+	startReload := func(t *testing.T) {
+		t.Helper()
+		stop := t.Context().Done()
+		done := make(chan error, 1)
+		go func() {
+			for {
+				if err := s.Reload(); err != nil {
+					done <- err
+					return
+				}
+				select {
+				case <-stop:
+					done <- nil
+					return
+				default:
+				}
+			}
+		}()
+		t.Cleanup(func() {
+			require_NoError(t, <-done)
+		})
+	}
+
+	t.Run("KeyValueGet", func(t *testing.T) {
+		kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "TEST", Storage: nats.MemoryStorage})
+		require_NoError(t, err)
+		rev, err := kv.PutString("key", "value")
+		require_NoError(t, err)
+
+		startReload(t)
+		for range 100 {
+			entry, err := kv.Get("key")
+			require_NoError(t, err)
+			require_Equal(t, string(entry.Value()), "value")
+			require_Equal(t, entry.Revision(), rev)
+		}
+	})
+
+	for _, test := range []struct {
+		name string
+		req  JSApiMsgGetRequest
+	}{
+		{"DirectGetBatch", JSApiMsgGetRequest{Seq: 1, Batch: 2}},
+		{"DirectGetMulti", JSApiMsgGetRequest{MultiLastFor: []string{"foo.*"}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req, err := json.Marshal(test.req)
+			require_NoError(t, err)
+			reply := nats.NewInbox()
+			sub, err := nc.SubscribeSync(reply)
+			require_NoError(t, err)
+			defer sub.Unsubscribe()
+
+			subject := fmt.Sprintf(JSDirectMsgGetT, "TEST")
+			startReload(t)
+			for range 100 {
+				require_NoError(t, nc.PublishRequest(subject, reply, req))
+				for i, value := range []string{"first", "second"} {
+					msg, err := sub.NextMsg(time.Second)
+					require_NoError(t, err)
+					require_Equal(t, string(msg.Data), value)
+					require_Equal(t, msg.Header.Get(JSSequence), strconv.Itoa(i+1))
+				}
+				msg, err := sub.NextMsg(time.Second)
+				require_NoError(t, err)
+				require_Equal(t, msg.Header.Get("Status"), "204")
+				require_Equal(t, msg.Header.Get(JSLastSequence), "2")
+			}
+		})
+	}
+
+	t.Run("CreateStream", func(t *testing.T) {
+		acc := s.globalAccount()
+		startReload(t)
+		for range 100 {
+			mset, err := acc.addStream(&StreamConfig{Name: "NEW", Storage: MemoryStorage})
+			require_NoError(t, err)
+			require_Equal(t, mset.msgs.mlen, 16)
+			require_Equal(t, mset.msgs.msz, 1024*1024)
+			require_NoError(t, mset.delete())
+		}
+	})
+}
+
 func TestJetStreamDirectGetBatchMaxBytes(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
@@ -18353,6 +19344,7 @@ func TestJetStreamDirectGetBatchMaxBytes(t *testing.T) {
 		reply := nats.NewInbox()
 		sub, err := nc.SubscribeSync(reply)
 		require_NoError(t, err)
+		require_NoError(t, sub.SetPendingLimits(-1, -1))
 		defer sub.Unsubscribe()
 		err = nc.PublishRequest("$JS.API.DIRECT.GET.TEST", reply, req)
 		require_NoError(t, err)
@@ -18696,6 +19688,12 @@ func TestJetStreamDirectGetMulti(t *testing.T) {
 
 			sub := sendRequest(&JSApiMsgGetRequest{MultiLastFor: []string{"foo.*"}})
 			checkResponses(sub, 3, p{"foo.foo", 97}, p{"foo.bar", 98}, p{"foo.baz", 99}, eob)
+			// MaxBytes includes the subject and data. Stop after the first result.
+			sub = sendRequest(&JSApiMsgGetRequest{
+				MultiLastFor: []string{"foo.*"},
+				MaxBytes:     len("foo.foo") + len("HELLO-32"),
+			})
+			checkResponses(sub, 3, p{"foo.foo", 97}, eob)
 			// Check with UpToSeq
 			sub = sendRequest(&JSApiMsgGetRequest{MultiLastFor: []string{"foo.*"}, UpToSeq: 3})
 			checkResponses(sub, 3, p{"foo.foo", 1}, p{"foo.bar", 2}, p{"foo.baz", 3}, eob)
@@ -18880,6 +19878,7 @@ func TestJetStreamDirectGetMultiPaging(t *testing.T) {
 		reply := nats.NewInbox()
 		sub, err := nc.SubscribeSync(reply)
 		require_NoError(t, err)
+		require_NoError(t, sub.SetPendingLimits(-1, -1))
 		err = nc.PublishRequest("$JS.API.DIRECT.GET.TEST", reply, req)
 		require_NoError(t, err)
 		return sub
@@ -19869,6 +20868,48 @@ func TestJetStreamRateLimitHighStreamIngest(t *testing.T) {
 		}
 	}
 	require_True(t, rateLimited)
+}
+
+func TestJetStreamRateLimitHighStreamIngestNoAck(t *testing.T) {
+	cfgFmt := []byte(fmt.Sprintf(`
+        jetstream: {
+            enabled: true
+            store_dir: %s
+            max_buffered_size: 1kb
+            max_buffered_msgs: 1
+        }
+       `, t.TempDir()))
+
+	conf := createConfFile(t, cfgFmt)
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"test"},
+		NoAck:    true,
+	})
+	require_NoError(t, err)
+
+	inbox := nc.NewRespInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+
+	msg := &nats.Msg{
+		Subject: "test",
+		Reply:   inbox,
+	}
+	for range 1000 {
+		require_NoError(t, nc.PublishMsg(msg))
+	}
+	require_NoError(t, nc.Flush())
+
+	// A no-ack stream must not reply, not even with a 429 when dropping messages.
+	_, err = sub.NextMsg(250 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
 }
 
 func TestJetStreamRateLimitHighStreamIngestDefaults(t *testing.T) {
@@ -21049,6 +22090,62 @@ func TestJetStreamWQMaxDeliveryReached(t *testing.T) {
 	sm, err := mset.store.LoadMsg(1, nil)
 	require_NoError(t, err)
 	require_Equal(t, sm.subj, "foo")
+}
+
+func TestJetStreamInterestAndWorkQueueSubjectsOutsideStream(t *testing.T) {
+	for _, retention := range []nats.RetentionPolicy{nats.InterestPolicy, nats.WorkQueuePolicy} {
+		for _, title := range []string{"transform", "sources", "subject-update"} {
+			t.Run(fmt.Sprintf("%s/%s", retention, title), func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
+
+				nc, js := jsClientConnect(t, s)
+				defer nc.Close()
+
+				// The stream has subject "foo", but stores a message under "bar".
+				cfg := &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: retention}
+				pubSubj := "bar"
+				switch title {
+				case "transform":
+					cfg.SubjectTransform = &nats.SubjectTransformConfig{Source: "foo", Destination: "bar"}
+					pubSubj = "foo"
+				case "sources":
+					_, err := js.AddStream(&nats.StreamConfig{Name: "SOURCE", Subjects: []string{"bar"}})
+					require_NoError(t, err)
+					cfg.Sources = []*nats.StreamSource{{Name: "SOURCE"}}
+				case "subject-update":
+					cfg.Subjects = []string{"foo", "bar"}
+				}
+				_, err := js.AddStream(cfg)
+				require_NoError(t, err)
+
+				// The filter equals the stream's subjects, so this consumer never receives "bar".
+				_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C1", FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+				require_NoError(t, err)
+				sub, err := js.PullSubscribe("bar", "C2", nats.BindStream("TEST"))
+				require_NoError(t, err)
+
+				_, err = js.Publish(pubSubj, nil)
+				require_NoError(t, err)
+				if title == "subject-update" {
+					cfg.Subjects = []string{"foo"}
+					_, err = js.UpdateStream(cfg)
+					require_NoError(t, err)
+				}
+
+				msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+				require_NoError(t, err)
+				require_Len(t, len(msgs), 1)
+				require_Equal(t, msgs[0].Subject, "bar")
+				require_NoError(t, msgs[0].AckSync())
+
+				// The only consumer interested in "bar" acked it, so it must be removed.
+				si, err := js.StreamInfo("TEST")
+				require_NoError(t, err)
+				require_Equal(t, si.State.Msgs, 0)
+			})
+		}
+	}
 }
 
 // https://github.com/nats-io/nats-server/issues/6874
@@ -23226,7 +24323,7 @@ func TestJetStreamInvalidConfigValues(t *testing.T) {
 			name:         "inactive_threshold",
 			setValue:     func(value int) { ccfg.InactiveThreshold = time.Duration(value) },
 			getValue:     func() int { return int(ccfg.InactiveThreshold) },
-			defaultValue: 0,
+			defaultValue: int(JsDeleteWaitTimeDefault),
 		},
 		{
 			name:         "priority_timeout",
@@ -23780,6 +24877,46 @@ func TestJetStreamOfflineStreamAndConsumerAfterDowngrade(t *testing.T) {
 	require_Equal(t, cl.Offline["DowngradeConsumerTest"], offlineReason)
 }
 
+func TestJetStreamOfflineConsumerWithUnknownEnumAfterDowngrade(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	port := s.getOpts().Port
+	sd := s.JetStreamConfig().StoreDir
+
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Storage: FileStorage})
+	require_NoError(t, err)
+	o, err := mset.addConsumer(&ConsumerConfig{
+		Durable:   "CONSUMER",
+		AckPolicy: AckExplicit,
+		Metadata:  map[string]string{"_nats.req.level": strconv.Itoa(math.MaxInt)},
+	})
+	require_NoError(t, err)
+	s.Shutdown()
+
+	metafile := filepath.Join(sd, globalAccountName, streamsDir, "TEST", consumerDir, "CONSUMER", JetStreamMetaFile)
+	buf, err := os.ReadFile(metafile)
+	require_NoError(t, err)
+	nbuf := bytes.Replace(buf, []byte(`"ack_policy":"explicit"`), []byte(`"ack_policy":"unknown"`), 1)
+	require_False(t, bytes.Equal(buf, nbuf))
+	require_NoError(t, os.WriteFile(metafile, nbuf, defaultFilePerms))
+	hh := o.store.(*consumerFileStore).hh
+	hh.Reset()
+	hh.Write(nbuf)
+	require_NoError(t, os.WriteFile(filepath.Join(filepath.Dir(metafile), JetStreamMetaFileSum), fmt.Appendf(nil, "%x", hh.Sum(nil)), defaultFilePerms))
+
+	s = RunJetStreamServerOnPort(port, sd)
+	defer s.Shutdown()
+
+	mset, err = s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	require_True(t, mset.closed.Load())
+	obs := mset.getPublicConsumers()
+	require_Len(t, len(obs), 1)
+	require_True(t, obs[0].isClosed())
+	require_Equal(t, obs[0].name, "CONSUMER")
+	require_Equal(t, obs[0].offlineReason, `unsupported - config error: invalid value "unknown" for field "ack_policy"`)
+}
+
 func TestJetStreamPersistModeAsync(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
@@ -24109,7 +25246,7 @@ func TestJetStreamScheduledMessageNotDeactivated(t *testing.T) {
 	}
 }
 
-func TestJetStreamScheduledMessageDeliveryPreservesTargetSchedule(t *testing.T) {
+func TestJetStreamScheduledMessageDeliveryReplacesTargetSchedule(t *testing.T) {
 	for _, storageType := range []StorageType{FileStorage, MemoryStorage} {
 		t.Run(storageType.String(), func(t *testing.T) {
 			s := RunBasicJetStreamServer(t)
@@ -24137,26 +25274,29 @@ func TestJetStreamScheduledMessageDeliveryPreservesTargetSchedule(t *testing.T) 
 			_, err = js.PublishMsg(mA)
 			require_NoError(t, err)
 
-			// Independent schedule on foo.B fires later and delivers onto foo.C.
-			// Storing the fired delivery from foo.A onto foo.B must not tear
-			// down foo.B's own schedule.
+			// Schedule on foo.B would fire later and deliver onto foo.C.
 			mB := nats.NewMsg("foo.B")
 			mB.Header.Set("Nats-Schedule", delay(2*time.Second))
 			mB.Header.Set("Nats-Schedule-Target", "foo.C")
 			_, err = js.PublishMsg(mB)
 			require_NoError(t, err)
+			firesAt := time.Now().Add(2 * time.Second)
 
-			// Wait for the foo.A schedule to fire onto foo.B.
+			// Wait for the foo.A schedule to deliver onto foo.B.
 			checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
-				_, err = js.GetLastMsg("TEST", "foo.B")
-				return err
+				rsm, err := js.GetLastMsg("TEST", "foo.B")
+				if err != nil {
+					return err
+				} else if scheduler := rsm.Header.Get(JSScheduler); scheduler != "foo.A" {
+					return fmt.Errorf("expected delivery from foo.A, got scheduler %q", scheduler)
+				}
+				return nil
 			})
 
-			// foo.B's schedule must still fire onto foo.C.
-			checkFor(t, 4*time.Second, 200*time.Millisecond, func() error {
-				_, err = js.GetLastMsg("TEST", "foo.C")
-				return err
-			})
+			// The delivery is now the last message on foo.B, so it replaced foo.B's schedule.
+			time.Sleep(time.Until(firesAt.Add(time.Second)))
+			_, err = js.GetLastMsg("TEST", "foo.C")
+			require_Error(t, err, nats.ErrMsgNotFound)
 		})
 	}
 }
@@ -25024,6 +26164,47 @@ func TestJetStreamFlowControlCrossAccountFanOut(t *testing.T) {
 	}
 }
 
+func TestJetStreamStreamUpdateInvalidSourceFilterSubject(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "ORIGIN", Subjects: []string{"origin.>"}})
+	require_NoError(t, err)
+
+	invalid := []string{"origin..x", "origin x", "origin.>.x", ".origin"}
+
+	// Creating a stream with an invalid source filter subject errors.
+	for _, filter := range invalid {
+		_, err = js.AddStream(&nats.StreamConfig{
+			Name:    "SOURCE",
+			Sources: []*nats.StreamSource{{Name: "ORIGIN", FilterSubject: filter}},
+		})
+		require_Error(t, err)
+	}
+
+	cfg := &nats.StreamConfig{
+		Name:    "SOURCE",
+		Sources: []*nats.StreamSource{{Name: "ORIGIN", FilterSubject: "origin.valid"}},
+	}
+	_, err = js.AddStream(cfg)
+	require_NoError(t, err)
+
+	// So does updating an existing stream, and the stored config must not change.
+	for _, filter := range invalid {
+		_, err = js.UpdateStream(&nats.StreamConfig{
+			Name:    "SOURCE",
+			Sources: []*nats.StreamSource{{Name: "ORIGIN", FilterSubject: filter}},
+		})
+		require_Error(t, err, NewJSSourceInvalidSubjectFilterError(fmt.Errorf("%w %s", ErrBadSubject, filter)))
+	}
+	si, err := js.StreamInfo("SOURCE")
+	require_NoError(t, err)
+	require_Equal(t, si.Config.Sources[0].FilterSubject, "origin.valid")
+}
+
 func TestJetStreamStreamCheckSourcesWithExternal(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
@@ -25568,6 +26749,83 @@ func TestJetStreamDurableStreamMirrorAndSourceIncorrectConsumerConfig(t *testing
 	cfg.Sources[0].FilterSubject = "filter"
 	_, err = jsStreamCreate(t, nc, cfg)
 	require_Error(t, err, NewJSSourceDurableConsumerCfgInvalidError())
+}
+
+// https://github.com/nats-io/nats-server/issues/8796
+func TestJetStreamDurableStreamSourcingStaleDeliveryAfterReset(t *testing.T) {
+	test := func(t *testing.T, source bool) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, _ := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := jsStreamCreate(t, nc, &StreamConfig{Name: "O", Subjects: []string{"foo"}, Storage: FileStorage})
+		require_NoError(t, err)
+		// Starts at s2, so the reset when setting up goes back to the ack floor at s1.
+		// Deliveries go elsewhere, we hand them to the mirror or source ourselves.
+		_, err = jsConsumerCreate(t, nc, "O", ConsumerConfig{
+			Durable:        "C",
+			DeliverSubject: "orig",
+			AckPolicy:      AckFlowControl,
+			DeliverPolicy:  DeliverByStartSequence,
+			OptStartSeq:    2,
+		}, false)
+		require_NoError(t, err)
+
+		ssi := &StreamSource{Name: "O", Consumer: &StreamConsumerSource{Name: "C", DeliverSubject: "dlv"}}
+		cfg := &StreamConfig{Name: "M", Storage: FileStorage}
+		if source {
+			cfg.Sources = []*StreamSource{ssi}
+		} else {
+			cfg.Mirror = ssi
+		}
+		_, err = jsStreamCreate(t, nc, cfg)
+		require_NoError(t, err)
+		mset, err := s.globalAccount().lookupStream("M")
+		require_NoError(t, err)
+
+		var si *sourceInfo
+		checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+			mset.mu.RLock()
+			defer mset.mu.RUnlock()
+			if si = mset.mirror; source {
+				for _, si = range mset.sources {
+				}
+			}
+			if si == nil || si.sub == nil {
+				return errors.New("consumer not set up yet")
+			}
+			return nil
+		})
+		deliver := func(dseq, sseq uint64) {
+			m := &inMsg{subj: "foo", rply: fmt.Sprintf("$JS.ACK.O.C.1.%d.%d.0.0", sseq, dseq), msg: []byte("x")}
+			if source {
+				mset.processInboundSourceMsg(si, m)
+			} else {
+				mset.processInboundMirrorMsg(m)
+			}
+		}
+
+		// A stale d1 = s1 from before the reset arrives first.
+		deliver(1, 1)
+		// A source would drop d1 = s2 by itself, a mirror only skips s2 if it's lost.
+		if source {
+			deliver(1, 2)
+		}
+		deliver(2, 3)
+
+		// The origin never deleted s2, so s3 must not be stored without it.
+		state := mset.state()
+		if source {
+			require_Equal(t, state.Msgs, 2)
+		} else {
+			require_Equal(t, state.LastSeq, 1)
+		}
+	}
+
+	t.Run("Mirror", func(t *testing.T) { test(t, false) })
+	t.Run("Source", func(t *testing.T) { test(t, true) })
 }
 
 func TestJetStreamDurableStreamSourcesWithUniqueConsumerNames(t *testing.T) {
@@ -26168,51 +27426,59 @@ func TestJetStreamSourceConsumerUsesScopedAPIReplySubject(t *testing.T) {
 		{"mirror", "consumer create", false, ""},
 		{"mirror", "consumer reset", true, "MIRROR_CONSUMER"},
 	} {
-		t.Run(test.kind+"/"+test.name, func(t *testing.T) {
-			s := RunBasicJetStreamServer(t)
-			defer s.Shutdown()
+		for _, domain := range []string{"LEAF", _EMPTY_} {
+			t.Run(fmt.Sprintf("%s/%s/domain=%q", test.kind, test.name, domain), func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
 
-			o := *s.getOpts()
-			o.FeatureFlags = map[string]bool{FeatureFlagJsAPIReplyFormatV2: true}
-			s.setOpts(&o)
+				o := *s.getOpts()
+				o.FeatureFlags = map[string]bool{FeatureFlagJsAPIReplyFormatV2: true}
+				o.JetStreamDomain = domain
+				s.setOpts(&o)
 
-			nc, _ := jsClientConnect(t, s)
-			defer nc.Close()
+				nc, _ := jsClientConnect(t, s)
+				defer nc.Close()
 
-			const apiPrefix = "$JS.CLOUD.API"
-			reqCh := make(chan *nats.Msg, 1)
-			_, err := nc.Subscribe(apiPrefix+".CONSUMER.>", func(m *nats.Msg) { reqCh <- m })
-			require_NoError(t, err)
-			require_NoError(t, nc.Flush())
+				const apiPrefix = "$JS.CLOUD.API"
+				reqCh := make(chan *nats.Msg, 1)
+				_, err := nc.Subscribe(apiPrefix+".CONSUMER.>", func(m *nats.Msg) { reqCh <- m })
+				require_NoError(t, err)
+				require_NoError(t, nc.Flush())
 
-			source := &StreamSource{
-				Name:     "ORIGIN",
-				External: &ExternalStream{ApiPrefix: apiPrefix},
-			}
-			if test.durable {
-				source.Consumer = &StreamConsumerSource{Name: test.consumer, DeliverSubject: "sync"}
-			}
-			cfg := &StreamConfig{Name: "SOURCE", Storage: MemoryStorage}
-			if test.kind == "mirror" {
-				cfg.Mirror = source
-			} else {
-				cfg.Sources = []*StreamSource{source}
-			}
-			addStream(t, nc, cfg)
+				source := &StreamSource{
+					Name:     "ORIGIN",
+					External: &ExternalStream{ApiPrefix: apiPrefix},
+				}
+				if test.durable {
+					source.Consumer = &StreamConsumerSource{Name: test.consumer, DeliverSubject: "sync"}
+				}
+				cfg := &StreamConfig{Name: "SOURCE", Storage: MemoryStorage}
+				if test.kind == "mirror" {
+					cfg.Mirror = source
+				} else {
+					cfg.Sources = []*StreamSource{source}
+				}
+				addStream(t, nc, cfg)
 
-			req := require_ChanRead(t, reqCh, time.Second)
-			consumer := test.consumer
-			if !test.durable {
-				var ccr CreateConsumerRequest
-				require_NoError(t, json.Unmarshal(req.Data, &ccr))
-				consumer = ccr.Config.Name
-			}
-			prefix := fmt.Sprintf("$JSC.R.CLOUD.%s.ORIGIN.%s.", getHash(globalAccountName), consumer)
-			if !strings.HasPrefix(req.Reply, prefix) {
-				t.Fatalf("expected scoped reply prefix %q, got %q", prefix, req.Reply)
-			}
-			require_Equal(t, len(strings.Split(req.Reply, ".")), 7)
-		})
+				req := require_ChanRead(t, reqCh, time.Second)
+				consumer := test.consumer
+				if !test.durable {
+					var ccr CreateConsumerRequest
+					require_NoError(t, json.Unmarshal(req.Data, &ccr))
+					consumer = ccr.Config.Name
+				}
+				// Domain is of the requesting server, not the remote one.
+				dtok := domain
+				if dtok == _EMPTY_ {
+					dtok = "_"
+				}
+				prefix := fmt.Sprintf("$JSC.R.%s.%s.ORIGIN.%s.", dtok, getHash(globalAccountName), consumer)
+				if !strings.HasPrefix(req.Reply, prefix) {
+					t.Fatalf("expected scoped reply prefix %q, got %q", prefix, req.Reply)
+				}
+				require_Equal(t, len(strings.Split(req.Reply, ".")), 7)
+			})
+		}
 	}
 }
 
@@ -26285,7 +27551,7 @@ func TestJetStreamHealthzConsumerCheckConcurrentMapRace(t *testing.T) {
 	stop := make(chan struct{})
 
 	// Writer: repeatedly create and delete consumers in the stream's map,
-	// holding mset.mu just like setConsumer/removeConsumer.
+	// through setConsumer/removeConsumer like the server does.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -26298,11 +27564,12 @@ func TestJetStreamHealthzConsumerCheckConcurrentMapRace(t *testing.T) {
 			}
 			name := fmt.Sprintf("C-%d", i)
 			i++
+			o := &consumer{name: name}
 			mset.mu.Lock()
-			mset.consumers[name] = &consumer{name: name}
+			mset.setConsumer(o)
 			mset.mu.Unlock()
 			mset.mu.Lock()
-			delete(mset.consumers, name)
+			mset.removeConsumer(o)
 			mset.mu.Unlock()
 		}
 	}()
@@ -27320,6 +28587,122 @@ func TestJetStreamDynamicMaxStoreStableAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestJetStreamStreamTransformsAccountFunctionsNotAvailable(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "O", Subjects: []string{"in.>"}})
+	require_NoError(t, err)
+
+	// Account scoped mapping functions are not resolved in stream configurations: the transforms reject them.
+	for _, fn := range []string{"{{account-hash()}}", "{{account-hash-import()}}", "{{account-hash-leaf-remote()}}"} {
+		for _, test := range []struct {
+			name     string
+			cfg      *nats.StreamConfig
+			expected string
+		}{
+			{"subject transform", &nats.StreamConfig{
+				Name: "T", Subjects: []string{"t.>"},
+				SubjectTransform: &nats.SubjectTransformConfig{Source: "t.>", Destination: fn + ".t.>"},
+			}, "not available"},
+			{"republish", &nats.StreamConfig{
+				Name: "T", Subjects: []string{"t.>"},
+				RePublish: &nats.RePublish{Source: ">", Destination: "rp." + fn + ".>"},
+			}, "not valid"},
+			{"mirror", &nats.StreamConfig{
+				Name: "T",
+				Mirror: &nats.StreamSource{Name: "O", SubjectTransforms: []nats.SubjectTransformConfig{
+					{Source: "in.>", Destination: "m." + fn + ".>"},
+				}},
+			}, "not available"},
+			{"source", &nats.StreamConfig{
+				Name: "T",
+				Sources: []*nats.StreamSource{{Name: "O", SubjectTransforms: []nats.SubjectTransformConfig{
+					{Source: "in.>", Destination: "s." + fn + ".>"},
+				}}},
+			}, "not available"},
+		} {
+			t.Run(fn+" "+test.name, func(t *testing.T) {
+				_, err := js.AddStream(test.cfg)
+				require_Error(t, err)
+				require_Contains(t, err.Error(), test.expected)
+			})
+		}
+	}
+}
+
+func TestJetStreamAccountImportAckV2AccountHash(t *testing.T) {
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		no_auth_user: rip
+		jetstream: {max_mem_store: 64GB, max_file_store: 10TB, store_dir: %q}
+		feature_flags { js_ack_fc_v2: true }
+		accounts: {
+			JS: {
+				jetstream: enabled
+				users: [ {user: dlc, password: foo} ]
+				exports [
+					{ stream: "deliver.ORDERS" }
+					{ service: "$JS.ACK._.{{account-hash()}}.ORDERS.*.>" }
+					{ service: "$JS.FC._.{{account-hash()}}.ORDERS.*.>" }
+				]
+			},
+			IU: {
+				users: [ {user: rip, password: bar} ]
+				imports [
+					{ stream:  { subject: "deliver.ORDERS", account: JS }, to: "d" }
+					{ service: { subject: "$JS.ACK._.{{account-hash-import()}}.ORDERS.*.>", account: JS } }
+					{ service: { subject: "$JS.FC._.{{account-hash-import()}}.ORDERS.*.>", account: JS } }
+				]
+			},
+		}
+	`, t.TempDir())))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	hash := getHash("JS")
+	acc, err := s.LookupAccount("JS")
+	require_NoError(t, err)
+	acc.mu.RLock()
+	_, hasAck := acc.exports.services["$JS.ACK._."+hash+".ORDERS.*.>"]
+	_, hasFC := acc.exports.services["$JS.FC._."+hash+".ORDERS.*.>"]
+	acc.mu.RUnlock()
+	require_True(t, hasAck)
+	require_True(t, hasFC)
+
+	mset, err := acc.addStream(&StreamConfig{Name: "ORDERS", Subjects: []string{"ORDERS.*"}})
+	require_NoError(t, err)
+	defer mset.delete()
+
+	ncJS := natsConnect(t, s.ClientURL(), nats.UserInfo("dlc", "foo"))
+	defer ncJS.Close()
+	sendStreamMsg(t, ncJS, "ORDERS.foo", "ORDERS-1")
+
+	// This is the rip user, in the account that imports the delivery subject and the ack service.
+	nc := clientConnectToServer(t, s)
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "d")
+	natsFlush(t, nc)
+
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "p", DeliverSubject: "deliver.ORDERS", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	defer o.delete()
+
+	m := natsNexMsg(t, sub, time.Second)
+	require_True(t, strings.HasPrefix(m.Reply, "$JS.ACK._."+hash+".ORDERS.p."))
+	// The ack crosses the account boundary through the imported service, and is acked back.
+	_, err = nc.Request(m.Reply, AckAck, time.Second)
+	require_NoError(t, err)
+	checkFor(t, time.Second, 25*time.Millisecond, func() error {
+		if info := o.info(); info.AckFloor.Consumer != 1 {
+			return fmt.Errorf("ack not processed: %+v", info.AckFloor)
+		}
+		return nil
+	})
+}
+
 func TestJetStreamInterestCheckWithoutConsumersDoesNotCompact(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
@@ -27349,4 +28732,1230 @@ func TestJetStreamInterestCheckWithoutConsumersDoesNotCompact(t *testing.T) {
 	require_Equal(t, state.Msgs, numMsgs)
 	require_Equal(t, state.FirstSeq, 1)
 	require_Equal(t, state.LastSeq, numMsgs)
+}
+
+func TestJetStreamInterestCheckZeroCheckFloorDoesNotPurge(t *testing.T) {
+	for _, st := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+		t.Run(st.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:      "TEST",
+				Subjects:  []string{"foo"},
+				Storage:   st,
+				Retention: nats.InterestPolicy,
+			})
+			require_NoError(t, err)
+
+			// Acks a prefix and still holds interest in every message after it.
+			sub, err := js.PullSubscribe("foo", "lagging")
+			require_NoError(t, err)
+
+			const numMsgs, numAcked = 100, 10
+			for range numMsgs {
+				_, err = js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+			for _, m := range fetchMsgs(t, sub, numAcked, 5*time.Second) {
+				require_NoError(t, m.AckSync())
+			}
+
+			// Closing while the check runs, before it ever completed a check,
+			// so its check returns early and leaves its check floor at 0.
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+				Durable:       "closing",
+				AckPolicy:     nats.AckNonePolicy,
+				DeliverPolicy: nats.DeliverNewPolicy,
+			})
+			require_NoError(t, err)
+			mset, err := s.GlobalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			o := mset.lookupConsumer("closing")
+			require_NotNil(t, o)
+			o.mu.Lock()
+			o.closed = true
+			o.mu.Unlock()
+
+			// A zero check floor must not compact the stream. Only the acked
+			// prefix is gone, the lagging consumer still needs the rest.
+			mset.checkInterestState()
+			o.mu.Lock()
+			o.closed = false
+			o.mu.Unlock()
+			state := mset.state()
+			require_Equal(t, state.Msgs, numMsgs-numAcked)
+			require_Equal(t, state.FirstSeq, numAcked+1)
+			require_Equal(t, state.LastSeq, numMsgs)
+		})
+	}
+}
+
+func TestJetStreamInterestCheckConsumerAheadOfStreamCompacts(t *testing.T) {
+	for _, st := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+		t.Run(st.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:      "TEST",
+				Subjects:  []string{"foo"},
+				Storage:   st,
+				Retention: nats.InterestPolicy,
+			})
+			require_NoError(t, err)
+
+			// Starts past the stream's last sequence, so it has no interest in
+			// any message in the stream.
+			const numMsgs = 100
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+				Durable:       "ahead",
+				AckPolicy:     nats.AckNonePolicy,
+				DeliverPolicy: nats.DeliverByStartSequencePolicy,
+				OptStartSeq:   numMsgs + 10,
+			})
+			require_NoError(t, err)
+
+			mset, err := s.GlobalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			for range numMsgs {
+				_, _, err = mset.store.StoreMsg("foo", nil, []byte("msg"), 0)
+				require_NoError(t, err)
+			}
+
+			// No consumer has interest in these messages, so they are removed.
+			mset.checkInterestState()
+			state := mset.state()
+			require_Equal(t, state.Msgs, 0)
+			require_Equal(t, state.FirstSeq, numMsgs+1)
+			require_Equal(t, state.LastSeq, numMsgs)
+		})
+	}
+}
+
+func TestJetStreamConcurrentEnableAndCreateFileStream(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	const iterations = 20
+	for i := 0; i < iterations; i++ {
+		accName := fmt.Sprintf("ACC_%d", i)
+		acc, _ := s.LookupOrRegisterAccount(accName)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		var enableErr error
+		go func() {
+			defer wg.Done()
+			enableErr = acc.EnableJetStream(nil, nil)
+		}()
+
+		var streamErr error
+		go func() {
+			defer wg.Done()
+			for range 500 {
+				_, streamErr = acc.addStream(&StreamConfig{
+					Name:     "S0",
+					Subjects: []string{"s0.>"},
+					Storage:  FileStorage,
+				})
+				if streamErr == nil || !IsNatsErr(streamErr, JSNotEnabledForAccountErr) {
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}()
+
+		wg.Wait()
+		require_NoError(t, enableErr)
+		require_NoError(t, streamErr)
+	}
+}
+
+func TestJetStreamEnableAccountStorageDirFailure(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	acc, _ := s.LookupOrRegisterAccount("ACC_FAIL")
+
+	// Place a file where the account's storage directory should go, so that
+	// creating the streams directory fails.
+	accDir := filepath.Join(s.JetStreamConfig().StoreDir, "ACC_FAIL")
+	require_NoError(t, os.WriteFile(accDir, []byte("x"), 0600))
+
+	// Enabling must fail and must not leave the account half enabled.
+	require_Error(t, acc.EnableJetStream(nil, nil))
+	require_False(t, acc.JetStreamEnabled())
+	require_Equal(t, s.JetStreamNumAccounts(), 1) // Only the global account.
+
+	// Once the problem is gone, a retry succeeds.
+	require_NoError(t, os.Remove(accDir))
+	require_NoError(t, acc.EnableJetStream(nil, nil))
+	require_True(t, acc.JetStreamEnabled())
+}
+
+// https://github.com/nats-io/nats-server/issues/8725
+func TestJetStreamDeleteStreamPreservesAccountDirectories(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	cfg := &nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"test"},
+		Storage:  nats.FileStorage,
+	}
+	_, err := js.AddStream(cfg)
+	require_NoError(t, err)
+
+	accDir := filepath.Join(s.JetStreamConfig().StoreDir, globalAccountName)
+	sdir := filepath.Join(accDir, streamsDir)
+
+	_, err = os.Stat(sdir)
+	require_NoError(t, err)
+
+	require_NoError(t, js.DeleteStream("TEST"))
+
+	// Allow any asynchronous cleanup goroutines time to run.
+	time.Sleep(50 * time.Millisecond)
+
+	// Streams and account directories must not be removed when deleting
+	// the last stream; they belong to the account lifecycle.
+	_, err = os.Stat(sdir)
+	require_NoError(t, err)
+	_, err = os.Stat(accDir)
+	require_NoError(t, err)
+
+	// Recreating the stream in the account must succeed immediately.
+	_, err = js.AddStream(cfg)
+	require_NoError(t, err)
+}
+
+func TestJetStreamConcurrentDeleteAndCreateStream(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	const (
+		name1 = "S1"
+		name2 = "S2"
+	)
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     name1,
+		Subjects: []string{"s1"},
+		Storage:  nats.FileStorage,
+	})
+	require_NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	var delErr, createErr error
+	start := make(chan struct{})
+
+	go func() {
+		defer wg.Done()
+		<-start
+		delErr = js.DeleteStream(name1)
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		_, createErr = js.AddStream(&nats.StreamConfig{
+			Name:     name2,
+			Subjects: []string{"s2"},
+			Storage:  nats.FileStorage,
+		})
+	}()
+
+	close(start)
+	wg.Wait()
+
+	require_NoError(t, delErr)
+	require_NoError(t, createErr)
+
+	require_NoError(t, js.DeleteStream(name2))
+}
+
+// All sources share one inbound queue. A message rejected for one source must not
+// drop the messages of other sources behind it, or those get their consumer recreated too.
+func TestJetStreamSourceRejectedMsgKeepsRestOfBatch(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	for _, name := range []string{"A", "B"} {
+		_, err := js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{name}})
+		require_NoError(t, err)
+	}
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:    "S",
+		Sources: []*nats.StreamSource{{Name: "A"}, {Name: "B"}},
+	})
+	require_NoError(t, err)
+
+	mset, err := s.globalAccount().lookupStream("S")
+	require_NoError(t, err)
+
+	checkMsgs := func(want uint64) {
+		t.Helper()
+		checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+			if n := mset.state().Msgs; n != want {
+				return fmt.Errorf("expected %d messages, got %d", want, n)
+			}
+			return nil
+		})
+	}
+
+	// Wait for both source consumers to deliver.
+	for _, subj := range []string{"A", "B"} {
+		_, err = js.Publish(subj, nil)
+		require_NoError(t, err)
+	}
+	checkMsgs(2)
+
+	// Hold the stream lock so the queued messages below are popped as one batch.
+	mset.mu.Lock()
+	unlock := sync.OnceFunc(mset.mu.Unlock)
+	defer unlock()
+	siA, siB, msgs := mset.sources["A > >"], mset.sources["B > >"], mset.smsgs
+	require_NotNil(t, siA)
+	require_NotNil(t, siB)
+	cname := siB.cname
+
+	checkQueued := func(want int) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+			if n := msgs.len(); n != want {
+				return fmt.Errorf("expected %d queued, got %d", want, n)
+			}
+			return nil
+		})
+	}
+	queueA := func(sseq, dseq uint64) {
+		reply := fmt.Sprintf("$JS.ACK.A.%s.1.%d.%d.%d.0", siA.cname, sseq, dseq, time.Now().UnixNano())
+		mset.queueInbound(msgs, "A", reply, nil, nil, siA, nil)
+	}
+
+	// Queue an already stored message. Once popped, the source goroutine blocks on the lock.
+	queueA(siA.sseq, siA.dseq)
+	checkQueued(0)
+
+	// A message for A with a delivery gap, then two for B, all left in the queue.
+	queueA(siA.sseq+1, siA.dseq+2)
+	for range 2 {
+		_, err = js.Publish("B", nil)
+		require_NoError(t, err)
+	}
+	checkQueued(3)
+	unlock()
+
+	// Both messages for B are stored without recreating its consumer.
+	checkMsgs(4)
+	mset.mu.RLock()
+	defer mset.mu.RUnlock()
+	require_Equal(t, siB.cname, cname)
+}
+
+// Adds a stream that's purged or deleted if a JetStream API request is issued on the user's behalf.
+func addJSAPIVictim(t *testing.T, nc *nats.Conn, js nats.JetStreamContext, name string, wait time.Duration) (purge string, checkVictim func()) {
+	t.Helper()
+	_, err := js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{name}})
+	require_NoError(t, err)
+	_, err = js.Publish(name, nil)
+	require_NoError(t, err)
+	purge = fmt.Sprintf(JSApiStreamPurgeT, name)
+	apiSub := natsSubSync(t, nc, purge)
+	natsFlush(t, nc)
+	return purge, func() {
+		t.Helper()
+		// Give any API request time to arrive.
+		time.Sleep(wait)
+		n, _, err := apiSub.Pending()
+		require_NoError(t, err)
+		require_Equal(t, n, 0)
+		si, err := js.StreamInfo(name)
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, 1)
+	}
+}
+
+func TestJetStreamRequestHandlerDropsJSReply(t *testing.T) {
+	var got string
+	cb := jsRequestHandler(func(_ *subscription, _ *client, _ *Account, _, reply string, _ []byte) { got = reply })
+	for _, test := range []struct{ reply, expected string }{
+		{"_INBOX.x", "_INBOX.x"},
+		{"_R_.x", "_R_.x"},
+		{"_GR_.aaaaaa.bbbbbb._INBOX.x", "_GR_.aaaaaa.bbbbbb._INBOX.x"},
+		{"$JS.API.STREAM.PURGE.X", _EMPTY_},
+		{"$JS.ACK.X.dur.1.1.1.0.0", _EMPTY_},
+		// Delivery strips one gateway prefix, a crafted reply could still wrap a JetStream subject.
+		{"_GR_.aaaaaa.bbbbbb.$JS.API.STREAM.PURGE.X", _EMPTY_},
+	} {
+		cb(nil, nil, nil, "subj", test.reply, nil)
+		require_Equal(t, got, test.expected)
+	}
+}
+
+func TestJetStreamIsFlowControlReply(t *testing.T) {
+	for _, test := range []struct {
+		reply    string
+		expected bool
+	}{
+		{"$JS.FC.S.C.abcd", true},
+		{"$JS.FC._.hash.S.C.abcd", true},
+		{"$JS.API.STREAM.PURGE.S", false},
+		// Delivery strips one gateway prefix, a crafted reply could still wrap a flow control subject.
+		{"_GR_.aaaaaa.bbbbbb.$JS.FC.S.C.abcd", false},
+	} {
+		require_Equal(t, isFlowControlReply(test.reply), test.expected)
+	}
+}
+
+func TestJetStreamReservedKind(t *testing.T) {
+	for _, test := range []struct {
+		subj          string
+		reserved, api bool
+	}{
+		{"$JS.API.STREAM.PURGE.S", true, true},
+		{"$JS.HUB.API.STREAM.PURGE.S", true, true},
+		{"$JS.EVENT.ADVISORY.API.AUDIT", true, false},
+		{"$JS.SNAPSHOT.ACK.S.abcd", true, false},
+		// An ack or flow control for a stream or domain named API.
+		{"$JS.ACK.API.C.1.1.1.0.0", true, false},
+		{"$JS.ACK.API.hash.S.C.1.1.1.0.0.x", true, false},
+		{"$JS.FC.API.C.abcd", true, false},
+		{"$JS.X.Y.STREAM.PURGE.S", false, false},
+		{"_INBOX.x", false, false},
+	} {
+		reserved, api := jsReservedKind(test.subj)
+		require_Equal(t, reserved, test.reserved)
+		require_Equal(t, api, test.api)
+	}
+}
+
+func TestJetStreamIsJSAliasRequestOnBehalf(t *testing.T) {
+	const api = "$JS.API.STREAM.PURGE.S"
+	type testCase struct {
+		name, subj, mapped, reply, to string
+		kind                          int
+		respGrant, jsReply, expected  bool
+	}
+	tests := []testCase{
+		// An import that isn't into a JetStream subject.
+		{name: "not js", kind: CLIENT, subj: "svc", respGrant: true, to: "svc"},
+		{name: "not js lookalike", kind: JETSTREAM, subj: "alias", to: "$JS.X.Y.STREAM.PURGE.S"},
+		// A response that re-enters a wildcard import keeps the _R_ subject as its destination.
+		{name: "response into wildcard import", kind: CLIENT, subj: "_R_.aaaaaa.bbbbbb", to: "_R_.aaaaaa.bbbbbb"},
+		// A user publishes through an alias it's allowed to publish to.
+		{name: "client", kind: CLIENT, subj: "alias", to: api},
+		{name: "client request", kind: CLIENT, subj: "alias", reply: "_INBOX.x", to: api},
+		{name: "client js subject", kind: CLIENT, subj: api, to: api},
+		// A response only allowed by allow_responses.
+		{name: "allow responses", kind: CLIENT, subj: "alias", respGrant: true, to: api, expected: true},
+		{name: "allow responses with reply", kind: CLIENT, subj: "alias", reply: "_INBOX.x", respGrant: true, to: api, expected: true},
+		// An ack only allowed by allow_responses, like for a push consumer in another account.
+		{name: "allow responses ack", kind: CLIENT, subj: "$JS.ACK.S.C.1.1.1.0.0", respGrant: true, to: "$JS.ACK.S.C.1.1.1.0.0"},
+		// Delivery strips a gateway prefix, but a subject that kept it is a reply as well.
+		{name: "gateway reply subject", kind: JETSTREAM, subj: "_GR_.aaaaaa.bbbbbb.alias", to: api, expected: true},
+		// A message from a kind that never issues an import.
+		{name: "route", kind: ROUTER, subj: "alias", to: api},
+		{name: "gateway", kind: GATEWAY, subj: "alias", to: api},
+	}
+	for _, kind := range []int{CLIENT, JETSTREAM, ACCOUNT, SYSTEM, LEAF} {
+		// A response through a response import, whoever responded and whatever its reply.
+		tests = append(tests,
+			testCase{name: "response import", kind: kind, subj: "_R_.aaaaaa.bbbbbb", to: api, expected: true},
+			testCase{name: "response import with reply", kind: kind, subj: "_R_.aaaaaa.bbbbbb", reply: "_INBOX.x", to: api, expected: true},
+		)
+		if kind == CLIENT {
+			continue
+		}
+		tests = append(tests,
+			// A JetStream subject, also from before a mapping.
+			testCase{name: "js subject", kind: kind, subj: api, reply: "_INBOX.x", to: api},
+			testCase{name: "flow control", kind: kind, subj: "$JS.FC.S.C.abcd", to: "$JS.FC.S.C.abcd"},
+			testCase{name: "domain mapping", kind: kind, subj: api, mapped: "$JS.hub.API.STREAM.PURGE.S", reply: "_INBOX.x", to: api},
+			// A mapping turned an alias into a JetStream subject.
+			testCase{name: "alias mapping", kind: kind, subj: api, mapped: "alias", to: api, expected: true},
+			// A request with a reply of its own.
+			testCase{name: "own request", kind: kind, subj: "alias", reply: "_INBOX.x", to: api},
+			// A response or delivery to a subject a user configured.
+			testCase{name: "response", kind: kind, subj: "alias", to: api, expected: true},
+			testCase{name: "ack reply", kind: kind, subj: "alias", reply: "$JS.ACK.S.C.1.1.1.0.0", jsReply: true, to: api, expected: true},
+			testCase{name: "domain api", kind: kind, subj: "alias", to: "$JS.hub.API.STREAM.PURGE.S", expected: true},
+			testCase{name: "ack", kind: kind, subj: "alias", to: "$JS.ACK.S.C.1.1.1.0.0", expected: true},
+			testCase{name: "flow control alias", kind: kind, subj: "alias", to: "$JS.FC.S.C.abcd", expected: true},
+			testCase{name: "snapshot", kind: kind, subj: "alias", to: "$JS.SNAPSHOT.ACK.S.abcd", expected: true},
+		)
+	}
+	for _, test := range tests {
+		c := &client{kind: test.kind}
+		c.pa.subject, c.pa.mapped, c.pa.reply, c.pa.respGrant = []byte(test.subj), []byte(test.mapped), []byte(test.reply), test.respGrant
+		if c.isJSAliasRequestOnBehalf(test.to, test.jsReply) != test.expected {
+			t.Errorf("%s %s: expected %v", c.kindString(), test.name, test.expected)
+		}
+	}
+}
+
+func TestJetStreamImportedJSAPIAliasAsServiceReplyRejected(t *testing.T) {
+	// Strict mode would reject some of the requests as invalid.
+	// Disable it so any request that reaches the API is processed.
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		jetstream: {max_mem_store: 64GB, max_file_store: 10TB, store_dir: %q, strict: false}
+		leafnodes: { listen: 127.0.0.1:-1 }
+		accounts: {
+			A: {
+				jetstream: enabled
+				users: [ { user: a, password: pwd } ]
+				exports: [ { service: "$JS.API.>" } ]
+			},
+			B: {
+				users: [ { user: req, password: pwd, permissions: { publish: ["dget", "svc", "svcleaf", "$SYS.REQ.USER.INFO"], subscribe: "_INBOX.>" } } ]
+				imports: [
+					{ service: { account: A, subject: "$JS.API.STREAM.PURGE.V1" }, to: "purge1" },
+					{ service: { account: A, subject: "$JS.API.STREAM.PURGE.V2" }, to: "purge2" },
+					{ service: { account: A, subject: "$JS.API.STREAM.PURGE.V3" }, to: "purge3" },
+					{ service: { account: A, subject: "$JS.API.STREAM.PURGE.V4" }, to: "purge4" },
+					{ service: { account: C, subject: "$JS.API.DIRECT.GET.SRC" }, to: "dget" },
+					{ service: { account: C, subject: "svc" } },
+					{ service: { account: C, subject: "svcleaf" } },
+				]
+			},
+			C: {
+				jetstream: enabled
+				users: [ { user: c, password: pwd }, { user: leaf, password: pwd } ]
+				exports: [ { service: "$JS.API.DIRECT.GET.SRC" }, { service: "svc" }, { service: "svcleaf" } ]
+			},
+		}
+	`, t.TempDir())))
+
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// A responder on a leafnode.
+	lconf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		accounts: { C: { users: [ { user: c, password: pwd } ] } }
+		leafnodes: { remotes: [ { url: "nats://leaf:pwd@127.0.0.1:%d", account: C } ] }
+	`, s.getOpts().LeafNode.Port)))
+	ln, _ := RunServerWithConfig(lconf)
+	defer ln.Shutdown()
+	checkLeafNodeConnected(t, s)
+
+	anc, ajs := jsClientConnect(t, s, nats.UserInfo("a", "pwd"))
+	defer anc.Close()
+	cnc, cjs := jsClientConnect(t, s, nats.UserInfo("c", "pwd"))
+	defer cnc.Close()
+	qnc := natsConnect(t, s.ClientURL(), nats.UserInfo("req", "pwd"))
+	defer qnc.Close()
+
+	_, err := cjs.AddStream(&nats.StreamConfig{Name: "SRC", Subjects: []string{"src"}, AllowDirect: true})
+	require_NoError(t, err)
+	_, err = cjs.Publish("src", nil)
+	require_NoError(t, err)
+
+	// An empty body is a valid purge request.
+	replies := make(chan string, 10)
+	respond := func(m *nats.Msg) {
+		replies <- m.Reply
+		m.Respond(nil)
+	}
+	_, err = cnc.Subscribe("svc", respond)
+	require_NoError(t, err)
+	natsFlush(t, cnc)
+	lnc := natsConnect(t, ln.ClientURL(), nats.UserInfo("c", "pwd"))
+	defer lnc.Close()
+	_, err = lnc.Subscribe("svcleaf", respond)
+	require_NoError(t, err)
+	natsFlush(t, lnc)
+	checkSubInterest(t, s, "C", "svcleaf", time.Second)
+
+	for _, test := range []struct {
+		name      string
+		victim    string
+		subj      string
+		reply     string
+		responder bool
+	}{
+		// A 404 response is an empty body.
+		{"jetstream", "V1", "dget", "purge1", false},
+		{"client", "V2", "svc", "purge2", true},
+		{"leafnode", "V3", "svcleaf", "purge3", true},
+		{"system", "V4", "$SYS.REQ.USER.INFO", "purge4", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The requester can't publish to the alias, so the response must not reach the API either.
+			_, checkVictim := addJSAPIVictim(t, anc, ajs, test.victim, 250*time.Millisecond)
+			require_NoError(t, qnc.PublishRequest(test.subj, test.reply, []byte(`{"seq":999}`)))
+			// Make sure the responder got the request, otherwise this isn't testing anything.
+			if test.responder {
+				select {
+				case reply := <-replies:
+					require_True(t, isServiceReply([]byte(reply)))
+				case <-time.After(time.Second):
+					t.Fatal("Expected the responder to get the request")
+				}
+			}
+			checkVictim()
+
+			// Make sure the requester can still get a normal response.
+			rm, err := qnc.Request(test.subj, []byte(`{"seq":1}`), time.Second)
+			require_NoError(t, err)
+			if test.responder {
+				<-replies
+			} else if test.subj == "dget" {
+				require_Equal(t, rm.Header.Get(JSSequence), "1")
+			}
+		})
+	}
+}
+
+func TestJetStreamAPIRequestOnUsersBehalfRejected(t *testing.T) {
+	// Strict mode would reject some of the requests as invalid.
+	// Disable it so any request that reaches the API is processed.
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		jetstream: {max_mem_store: 64GB, max_file_store: 10TB, store_dir: %q, strict: false}
+		accounts: {
+			A: {
+				jetstream: enabled
+				users: [
+					{ user: admin, password: s3cr3t },
+					{ user: resp, password: pwd, permissions: { publish: { deny: ">" }, subscribe: { allow: ["svc", "deliver"] }, allow_responses: true } },
+				]
+			},
+		}
+	`, t.TempDir())))
+
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s, nats.UserInfo("admin", "s3cr3t"))
+	defer nc.Close()
+
+	// An internal client skips the client check, like a routed request from an unpatched server.
+	acc, err := s.lookupAccount("A")
+	require_NoError(t, err)
+
+	// Collects the async errors of a connection, to expect a permissions violation.
+	violations := func(nc *nats.Conn) func(t *testing.T, violation string) {
+		errCh := make(chan error, 10)
+		nc.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, e error) {
+			select {
+			case errCh <- e:
+			default:
+			}
+		})
+		return func(t *testing.T, violation string) {
+			t.Helper()
+			select {
+			case e := <-errCh:
+				require_Contains(t, e.Error(), violation)
+			case <-time.After(time.Second):
+				t.Fatalf("Expected to get a permissions error, got none")
+			}
+		}
+	}
+
+	_, err = js.AddStream(&nats.StreamConfig{Name: "SRC", Subjects: []string{"src"}, AllowDirect: true})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("SRC", &nats.ConsumerConfig{Durable: "dur", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	_, err = js.Publish("src", []byte("{}"))
+	require_NoError(t, err)
+
+	t.Run("reply", func(t *testing.T) {
+		expectViolation := violations(nc)
+		next := fmt.Sprintf(JSApiRequestNextT, "SRC", "dur")
+
+		// Pull a message, its ack reply is used for the ack case below.
+		sub := natsSubSync(t, nc, "_INBOX.pull")
+		require_NoError(t, nc.PublishRequest(next, "_INBOX.pull", []byte(`{"batch":1}`)))
+		m := natsNexMsg(t, sub, time.Second)
+
+		// A subject added by a stream update is subscribed separately.
+		_, err := js.UpdateStream(&nats.StreamConfig{Name: "SRC", Subjects: []string{"src", "upd"}, AllowDirect: true})
+		require_NoError(t, err)
+
+		for i, test := range []struct{ name, subject, body string }{
+			{"direct get", fmt.Sprintf(JSDirectMsgGetT, "SRC"), `{"seq":1}`},
+			{"direct get last by subject", fmt.Sprintf(JSDirectGetLastBySubjectT, "SRC", "src"), ""},
+			{"next request", next, `{"batch":1,"no_wait":true}`},
+			// Ack with +NXT uses the ack's reply for the next pull request.
+			{"ack next", m.Reply, `+NXT {"batch":1,"no_wait":true}`},
+			{"reset", fmt.Sprintf(JSApiConsumerResetT, "SRC", "dur"), ""},
+			{"stream publish", "src", "{}"},
+			{"stream publish after update", "upd", "{}"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				reply, checkVictim := addJSAPIVictim(t, nc, js, fmt.Sprintf("V%d", i), 0)
+				require_NoError(t, nc.PublishRequest(test.subject, reply, []byte(test.body)))
+				expectViolation(t, "Permissions Violation for Publish with Reply")
+				require_NoError(t, s.sendInternalAccountMsgWithReply(acc, test.subject, reply, nil, []byte(test.body), false))
+
+				// Make sure the request is handled with a normal reply, otherwise the above isn't testing anything.
+				// The requests are handled in order, so any API request would have arrived by now.
+				inbox := nats.NewInbox()
+				rsub := natsSubSync(t, nc, inbox)
+				natsFlush(t, nc)
+				require_NoError(t, s.sendInternalAccountMsgWithReply(acc, test.subject, inbox, nil, []byte(test.body), false))
+				natsNexMsg(t, rsub, time.Second)
+				checkVictim()
+			})
+		}
+
+		// A restore chunk is acked with an empty body, so a valid purge request.
+		// Without a reply the restore is aborted, so wait instead of checking a normal reply.
+		purge, checkVictim := addJSAPIVictim(t, nc, js, "VRST", 250*time.Millisecond)
+		req, err := json.Marshal(&JSApiStreamRestoreRequest{Config: StreamConfig{Name: "RST", Storage: FileStorage}})
+		require_NoError(t, err)
+		rmsg, err := nc.Request(fmt.Sprintf(JSApiStreamRestoreT, "RST"), req, time.Second)
+		require_NoError(t, err)
+		var resp JSApiStreamRestoreResponse
+		require_NoError(t, json.Unmarshal(rmsg.Data, &resp))
+		require_True(t, resp.Error == nil)
+		// The restore subscribes with the account's internal client, so it needs echo.
+		require_NoError(t, s.sendInternalAccountMsgWithReply(acc, resp.DeliverSubject, purge, nil, []byte("chunk"), true))
+		checkVictim()
+	})
+
+	t.Run("destination", func(t *testing.T) {
+		purge, checkVictim := addJSAPIVictim(t, nc, js, "VD", 0)
+
+		// Idle heartbeats are an empty body, so a valid purge request.
+		for _, dsubj := range []string{purge, "$JS.hub.API.STREAM.PURGE.VD", "$JS.ACK.SRC.dur", "$JS.FC.SRC.dur", "$JS.SNAPSHOT.ACK.SRC", "$JS.EVENT.ADVISORY.API", "_GR_.abcdef.ghijkl." + purge} {
+			_, err := js.AddConsumer("SRC", &nats.ConsumerConfig{Durable: "push", DeliverSubject: dsubj, Heartbeat: 100 * time.Millisecond})
+			require_Error(t, err, NewJSConsumerInvalidDeliverSubjectError())
+		}
+		_, err := js.AddConsumer("SRC", &nats.ConsumerConfig{Durable: "push", DeliverSubject: "deliver"})
+		require_NoError(t, err)
+
+		// Replicas apply an update without the API's checks, for example proposed by an older meta leader.
+		mset, err := acc.lookupStream("SRC")
+		require_NoError(t, err)
+		o := mset.lookupConsumer("push")
+		cfg := o.config()
+		cfg.DeliverSubject = purge
+		require_Error(t, o.updateConfig(&cfg), NewJSConsumerInvalidDeliverSubjectError())
+		require_NoError(t, js.DeleteConsumer("SRC", "push"))
+
+		// Mirror and source consumers deliver on these subjects, also with an external deliver prefix.
+		for _, dsubj := range []string{"$JS.M.dur", "$JS.S.dur", "$JS.ext.M.dur"} {
+			_, err = js.AddConsumer("SRC", &nats.ConsumerConfig{Durable: "push", DeliverSubject: dsubj})
+			require_NoError(t, err)
+			require_NoError(t, js.DeleteConsumer("SRC", "push"))
+		}
+
+		// The final snapshot chunk is an empty body, so a valid purge request.
+		req, err := json.Marshal(&JSApiStreamSnapshotRequest{DeliverSubject: purge})
+		require_NoError(t, err)
+		rmsg, err := nc.Request(fmt.Sprintf(JSApiStreamSnapshotT, "SRC"), req, time.Second)
+		require_NoError(t, err)
+		var resp JSApiStreamSnapshotResponse
+		require_NoError(t, json.Unmarshal(rmsg.Data, &resp))
+		require_Error(t, resp.Error, NewJSSnapshotDeliverSubjectInvalidError())
+
+		// The republish transform can produce any subject, so the republished subject must be checked.
+		_, err = js.AddStream(&nats.StreamConfig{
+			Name:      "RP",
+			Subjects:  []string{"rp.>"},
+			RePublish: &nats.RePublish{Source: "rp.*.*.*.*.*", Destination: "{{wildcard(1)}}.{{wildcard(2)}}.{{wildcard(3)}}.{{wildcard(4)}}.{{wildcard(5)}}"},
+		})
+		require_NoError(t, err)
+		_, err = js.Publish("rp."+purge, []byte("{}"))
+		require_NoError(t, err)
+
+		// Make sure a normal republish still works.
+		// Republishes are sent in order, so any API request would have arrived by now.
+		sub := natsSubSync(t, nc, "a.b.c.d.e")
+		_, err = js.Publish("rp.a.b.c.d.e", []byte("{}"))
+		require_NoError(t, err)
+		natsNexMsg(t, sub, time.Second)
+		checkVictim()
+	})
+
+	t.Run("sourcing control message", func(t *testing.T) {
+		purge, checkVictim := addJSAPIVictim(t, nc, js, "VFC", 0)
+		_, err := js.AddStream(&nats.StreamConfig{Name: "ORIGIN", Subjects: []string{"origin"}})
+		require_NoError(t, err)
+		_, err = js.AddStream(&nats.StreamConfig{Name: "M", Mirror: &nats.StreamSource{Name: "ORIGIN"}})
+		require_NoError(t, err)
+		_, err = js.AddStream(&nats.StreamConfig{Name: "S", Sources: []*nats.StreamSource{{Name: "ORIGIN"}}})
+		require_NoError(t, err)
+
+		fcSub := natsSubSync(t, nc, "$JS.FC.ORIGIN.>")
+		natsFlush(t, nc)
+
+		stalled := func(reply string) []byte {
+			return fmt.Appendf(nil, "NATS/1.0 100 Idle Heartbeat\r\n%s: %s\r\n\r\n", JSConsumerStalled, reply)
+		}
+		fcRequest := []byte("NATS/1.0 100 FlowControl Request\r\n\r\n")
+
+		for _, name := range []string{"M", "S"} {
+			mset, err := acc.lookupStream(name)
+			require_NoError(t, err)
+			// Anyone that can publish to the deliver subject of a mirror or source controls its control messages.
+			var dsubj, fcPre string
+			checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+				mset.mu.RLock()
+				defer mset.mu.RUnlock()
+				si := mset.mirror
+				for _, ssi := range mset.sources {
+					si = ssi
+				}
+				if si == nil || si.sub == nil || si.cname == _EMPTY_ {
+					return fmt.Errorf("no consumer for %q yet", name)
+				}
+				dsubj, fcPre = string(si.sub.subject), fmt.Sprintf("$JS.FC.ORIGIN.%s.", si.cname)
+				return nil
+			})
+
+			// An idle heartbeat reporting to be stalled on a reply that's not for flow control.
+			require_NoError(t, s.sendInternalAccountMsgWithReply(acc, dsubj, _EMPTY_, stalled(purge), nil, false))
+			// A flow control request with a reply that's not for flow control.
+			require_NoError(t, s.sendInternalAccountMsgWithReply(acc, dsubj, purge, fcRequest, nil, false))
+
+			// Make sure flow control replies are still sent, otherwise the above isn't testing anything.
+			require_NoError(t, s.sendInternalAccountMsgWithReply(acc, dsubj, _EMPTY_, stalled(fcPre+"stal"), nil, false))
+			require_Equal(t, natsNexMsg(t, fcSub, time.Second).Subject, fcPre+"stal")
+			require_NoError(t, s.sendInternalAccountMsgWithReply(acc, dsubj, fcPre+"reqs", fcRequest, nil, false))
+			require_Equal(t, natsNexMsg(t, fcSub, time.Second).Subject, fcPre+"reqs")
+
+			// A reply replicated by a server without the flow control reply check.
+			mset.mu.Lock()
+			mset.sendFlowControlReply(purge, nil)
+			mset.sendFlowControlReply(fcPre+"repl", nil)
+			mset.mu.Unlock()
+			require_Equal(t, natsNexMsg(t, fcSub, time.Second).Subject, fcPre+"repl")
+
+			// The replies are sent in order, so any purge request would have arrived by now.
+			checkVictim()
+		}
+	})
+
+	t.Run("allow responses", func(t *testing.T) {
+		purge, checkVictim := addJSAPIVictim(t, nc, js, "VAR", 0)
+		rnc, _ := jsClientConnect(t, s, nats.UserInfo("resp", "pwd"))
+		defer rnc.Close()
+		expectViolation := violations(rnc)
+
+		// A non-JSON body is a valid purge request.
+		_, err := rnc.Subscribe("svc", func(m *nats.Msg) { m.Respond([]byte("not json")) })
+		require_NoError(t, err)
+		natsFlush(t, rnc)
+		require_NoError(t, s.sendInternalAccountMsgWithReply(acc, "svc", purge, nil, nil, false))
+		expectViolation(t, "Permissions Violation for Publish")
+		checkVictim()
+
+		// Make sure the responder can still ack, since an ack isn't an API request.
+		_, err = js.AddConsumer("VAR", &nats.ConsumerConfig{Durable: "dur", DeliverSubject: "deliver", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+		sub := natsSubSync(t, rnc, "deliver")
+		require_NoError(t, natsNexMsg(t, sub, time.Second).Ack())
+		checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+			if ci, err := js.ConsumerInfo("VAR", "dur"); err != nil || ci.AckFloor.Consumer != 1 {
+				return fmt.Errorf("expected ack floor 1, got %+v, %v", ci, err)
+			}
+			return nil
+		})
+	})
+}
+
+func TestJetStreamImportedJSAPIAliasRejected(t *testing.T) {
+	// Strict mode would reject some of the requests as invalid.
+	// Disable it so any request that reaches the API is processed.
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		jetstream: {max_mem_store: 64GB, max_file_store: 10TB, store_dir: %q, domain: hub, strict: false}
+		leafnodes: { listen: 127.0.0.1:-1 }
+		accounts: {
+			A: {
+				jetstream: enabled
+				users: [ { user: a, password: pwd } ]
+				exports: [ { service: "$JS.API.>" }, { service: "$JS.FC.>" }, { stream: "deliver.B.>" } ]
+			},
+			B: {
+				jetstream: enabled
+				users: [
+					{ user: b, password: pwd },
+					{ user: leaf, password: pwd },
+					{ user: req, password: pwd, permissions: { publish: "svc", subscribe: "_INBOX.>" } },
+					{ user: resp, password: pwd, permissions: { publish: { deny: ">" }, subscribe: "svc", allow_responses: true } },
+				]
+				mappings: { "JS.B.API.>": "$JS.API.>" }
+				exports: [ { service: "JS.A.API.>" } ]
+				imports: [
+					{ service: { account: A, subject: "$JS.API.>" }, to: "JS.A.API.>" },
+					{ service: { account: A, subject: "$JS.API.>" }, to: "$JS.X.Y.>" },
+					{ service: { account: A, subject: "$JS.FC.>" } },
+					{ stream: { account: A, subject: "deliver.B.>" } },
+				]
+			},
+			C: {
+				jetstream: enabled
+				users: [ { user: c, password: pwd } ]
+				imports: [ { service: { account: B, subject: "JS.A.API.>" }, to: "JS.C.API.>" } ]
+			},
+		}
+	`, t.TempDir())))
+
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	// JetStream on the leafnode doesn't know about the hub's alias.
+	lconf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		jetstream: {max_mem_store: 64GB, max_file_store: 10TB, store_dir: %q, domain: leaf}
+		accounts: { B: { jetstream: enabled, users: [ { user: b, password: pwd } ] } }
+		leafnodes: { remotes: [ { url: "nats://leaf:pwd@127.0.0.1:%d", account: B } ] }
+	`, t.TempDir(), s.getOpts().LeafNode.Port)))
+	ln, _ := RunServerWithConfig(lconf)
+	defer ln.Shutdown()
+	checkLeafNodeConnected(t, s)
+
+	anc, ajs := jsClientConnect(t, s, nats.UserInfo("a", "pwd"))
+	defer anc.Close()
+	bnc, bjs := jsClientConnect(t, s, nats.UserInfo("b", "pwd"))
+	defer bnc.Close()
+	lnc, ljs := jsClientConnect(t, ln, nats.UserInfo("b", "pwd"))
+	defer lnc.Close()
+	lacc, err := ln.lookupAccount("B")
+	require_NoError(t, err)
+
+	// Every case gets its own victim, so a failure doesn't affect the others.
+	newVictim := func(t *testing.T, name, prefix string) (string, func()) {
+		t.Helper()
+		// Give any API request sent through the alias time to arrive.
+		purge, checkVictim := addJSAPIVictim(t, anc, ajs, name, 250*time.Millisecond)
+		return strings.Replace(purge, JSApiPrefix, prefix, 1), checkVictim
+	}
+	// Makes sure messages reach the hub's alias, otherwise this isn't testing anything.
+	hubSub := func(t *testing.T, dsubj string) *nats.Subscription {
+		t.Helper()
+		sub := natsSubSync(t, bnc, dsubj)
+		natsFlush(t, bnc)
+		// The leafnode only forwards once the hub's interest has propagated.
+		checkSubInterest(t, ln, "B", dsubj, 2*time.Second)
+		return sub
+	}
+
+	// A non-JSON body is a valid purge request.
+	_, err = bjs.AddStream(&nats.StreamConfig{Name: "SRC", Subjects: []string{"src"}, AllowDirect: true})
+	require_NoError(t, err)
+	_, err = bjs.Publish("src", []byte("not json"))
+	require_NoError(t, err)
+	_, err = ljs.AddStream(&nats.StreamConfig{Name: "LSRC", Subjects: []string{"lsrc"}, AllowDirect: true})
+	require_NoError(t, err)
+	_, err = ljs.Publish("lsrc", []byte("not json"))
+	require_NoError(t, err)
+
+	t.Run("direct get", func(t *testing.T) {
+		dsubj, checkVictim := newVictim(t, "V1", "JS.A.API")
+		sub := hubSub(t, dsubj)
+		require_NoError(t, bnc.PublishRequest(fmt.Sprintf(JSDirectMsgGetT, "SRC"), dsubj, []byte(`{"seq":1}`)))
+		natsNexMsg(t, sub, time.Second)
+		checkVictim()
+
+		// JetStream on the leafnode responds through the hub's alias as well.
+		// A 404 response is an empty body, so a valid purge request.
+		dsubj, checkVictim = newVictim(t, "V1L", "JS.A.API")
+		sub = hubSub(t, dsubj)
+		require_NoError(t, lnc.PublishRequest(fmt.Sprintf(JSDirectMsgGetT, "LSRC"), dsubj, []byte(`{"seq":999}`)))
+		natsNexMsg(t, sub, time.Second)
+		checkVictim()
+	})
+
+	t.Run("push consumer", func(t *testing.T) {
+		for _, test := range []struct {
+			name   string
+			nc     *nats.Conn
+			js     nats.JetStreamContext
+			stream string
+		}{
+			{"V2", bnc, bjs, "SRC"},
+			// JetStream on the leafnode delivers through the hub's alias as well.
+			{"V2L", lnc, ljs, "LSRC"},
+		} {
+			dsubj, checkVictim := newVictim(t, test.name, "JS.A.API")
+			sub := hubSub(t, dsubj)
+			// The consumer only delivers if there's local interest besides the import.
+			natsSubSync(t, test.nc, dsubj)
+			natsFlush(t, test.nc)
+
+			// Messages are a non-JSON body, and idle heartbeats an empty body, so both valid purge requests.
+			_, err := test.js.AddConsumer(test.stream, &nats.ConsumerConfig{Durable: "dur", DeliverSubject: dsubj, Heartbeat: 100 * time.Millisecond})
+			require_NoError(t, err)
+			natsNexMsg(t, sub, time.Second)
+			natsNexMsg(t, sub, time.Second)
+			checkVictim()
+			require_NoError(t, test.js.DeleteConsumer(test.stream, "dur"))
+		}
+
+		// A delivery that crossed a gateway on the leafnode's side has a gateway routed ack reply.
+		dsubj, checkVictim := newVictim(t, "V2G", "JS.A.API")
+		sub := hubSub(t, dsubj)
+		require_NoError(t, ln.sendInternalAccountMsgWithReply(lacc, dsubj, "_GR_.aaaaaa.bbbbbb.$JS.ACK.LSRC.dur.1.1.1.0.0", nil, []byte("not json"), false))
+		natsNexMsg(t, sub, time.Second)
+		checkVictim()
+	})
+
+	t.Run("republish", func(t *testing.T) {
+		// An alias could also look like a JetStream subject.
+		dsubj, checkVictim := newVictim(t, "V3", "$JS.X.Y")
+		sub := hubSub(t, dsubj)
+		_, err := bjs.AddStream(&nats.StreamConfig{Name: "RP", Subjects: []string{"rp"}, RePublish: &nats.RePublish{Source: "rp", Destination: dsubj}})
+		require_NoError(t, err)
+		_, err = bjs.Publish("rp", []byte("not json"))
+		require_NoError(t, err)
+		// Make sure the republish reached the alias, otherwise this isn't testing anything.
+		natsNexMsg(t, sub, time.Second)
+		checkVictim()
+	})
+
+	t.Run("snapshot", func(t *testing.T) {
+		cnc, cjs := jsClientConnect(t, s, nats.UserInfo("c", "pwd"))
+		defer cnc.Close()
+		_, err := cjs.AddStream(&nats.StreamConfig{Name: "CSRC", Subjects: []string{"csrc"}})
+		require_NoError(t, err)
+
+		// Only chunks that aren't the last have a JetStream reply, so the snapshot needs multiple.
+		data := make([]byte, 8*1024)
+		crand.Read(data)
+		_, err = cjs.Publish("csrc", data)
+		require_NoError(t, err)
+
+		// A chained import rewrites that reply before reaching the API.
+		dsubj, checkVictim := newVictim(t, "V4", "JS.C.API")
+		// The snapshot only starts once there's interest besides the import.
+		sub := natsSubSync(t, cnc, dsubj)
+		natsFlush(t, cnc)
+
+		req, err := json.Marshal(&JSApiStreamSnapshotRequest{DeliverSubject: dsubj, ChunkSize: 1024})
+		require_NoError(t, err)
+		rmsg, err := cnc.Request(fmt.Sprintf(JSApiStreamSnapshotT, "CSRC"), req, time.Second)
+		require_NoError(t, err)
+		var resp JSApiStreamSnapshotResponse
+		require_NoError(t, json.Unmarshal(rmsg.Data, &resp))
+		require_True(t, resp.Error == nil)
+
+		// Make sure a chunk with a reply was delivered, otherwise this isn't testing anything.
+		require_True(t, natsNexMsg(t, sub, time.Second).Reply != _EMPTY_)
+		checkVictim()
+	})
+
+	t.Run("api", func(t *testing.T) {
+		newVictim(t, "V5", "JS.A.API")
+
+		// Make sure the API can still be used through the alias, by a user, a leafnode and an external mirror.
+		for _, nc := range []*nats.Conn{bnc, lnc} {
+			rm, err := nc.Request(fmt.Sprintf("JS.A.API.STREAM.INFO.%s", "V5"), nil, time.Second)
+			require_NoError(t, err)
+			var resp JSApiStreamInfoResponse
+			require_NoError(t, json.Unmarshal(rm.Data, &resp))
+			require_True(t, resp.Error == nil)
+		}
+
+		_, err = bjs.AddStream(&nats.StreamConfig{
+			Name:   "MIRROR",
+			Mirror: &nats.StreamSource{Name: "V5", External: &nats.ExternalStream{APIPrefix: "JS.A.API", DeliverPrefix: "deliver.B"}},
+		})
+		require_NoError(t, err)
+		checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+			if si, err := bjs.StreamInfo("MIRROR"); err != nil || si.State.Msgs != 1 {
+				return fmt.Errorf("expected 1 mirrored message, got %+v, %v", si, err)
+			}
+			return nil
+		})
+
+		// Make sure a user can still publish through the alias without a reply.
+		dsubj, _ := newVictim(t, "V6", "JS.A.API")
+		require_NoError(t, bnc.Publish(dsubj, nil))
+		checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+			if si, err := ajs.StreamInfo("V6"); err != nil || si.State.Msgs != 0 {
+				return fmt.Errorf("expected V6 to be purged, got %+v, %v", si, err)
+			}
+			return nil
+		})
+	})
+
+	t.Run("allow responses", func(t *testing.T) {
+		dsubj, checkVictim := newVictim(t, "V7", "JS.A.API")
+		rnc := natsConnect(t, s.ClientURL(), nats.UserInfo("resp", "pwd"))
+		defer rnc.Close()
+		replies := make(chan string, 10)
+		// A non-JSON body is a valid purge request.
+		_, err := rnc.Subscribe("svc", func(m *nats.Msg) {
+			replies <- m.Reply
+			m.Respond([]byte("not json"))
+		})
+		require_NoError(t, err)
+		natsFlush(t, rnc)
+
+		// The requester can't publish to the alias, so the responder must not either.
+		qnc := natsConnect(t, s.ClientURL(), nats.UserInfo("req", "pwd"))
+		defer qnc.Close()
+		require_NoError(t, qnc.PublishRequest("svc", dsubj, nil))
+		select {
+		case reply := <-replies:
+			require_Equal(t, reply, dsubj)
+		case <-time.After(time.Second):
+			t.Fatal("Expected the responder to get the request")
+		}
+		checkVictim()
+	})
+
+	t.Run("mapping", func(t *testing.T) {
+		_, err := bjs.AddStream(&nats.StreamConfig{Name: "VB", Subjects: []string{"VB"}})
+		require_NoError(t, err)
+		_, err = bjs.Publish("VB", nil)
+		require_NoError(t, err)
+
+		// A mapping can also turn a subject into a JetStream API request, before it reaches the import.
+		dsubj := "JS.B.API.STREAM.PURGE.VB"
+		sub := natsSubSync(t, bnc, fmt.Sprintf(JSApiStreamPurgeT, "VB"))
+		natsFlush(t, bnc)
+		checkSubInterest(t, ln, "B", dsubj, 2*time.Second)
+
+		// JetStream on the leafnode responds through the hub's mapping.
+		// A 404 response is an empty body, so a valid purge request.
+		require_NoError(t, lnc.PublishRequest(fmt.Sprintf(JSDirectMsgGetT, "LSRC"), dsubj, []byte(`{"seq":999}`)))
+		// Make sure the response reached the hub as an API request, otherwise this isn't testing anything.
+		natsNexMsg(t, sub, time.Second)
+		time.Sleep(250 * time.Millisecond)
+		si, err := bjs.StreamInfo("VB")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, 1)
+	})
+}
+
+func TestJetStreamStoredReservedDeliverSubjectRejected(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"TEST"}})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "dur", DeliverSubject: "deliver"})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("dur")
+	require_NotNil(t, o)
+	// Stores a reserved deliver subject for a consumer, like an older server or a crafted snapshot could have.
+	cfg := o.config()
+	cfg.DeliverSubject = fmt.Sprintf(JSApiStreamPurgeT, "VICTIM")
+	require_NoError(t, o.store.UpdateConfig(&cfg))
+	scfg := mset.config()
+	sr, err := mset.snapshot(5*time.Second, false, true)
+	require_NoError(t, err)
+	snapshot, err := io.ReadAll(sr.Reader)
+	require_NoError(t, err)
+
+	sd := s.JetStreamConfig().StoreDir
+	s.Shutdown()
+	s = RunJetStreamServerOnPort(-1, sd)
+	defer s.Shutdown()
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+
+	// The consumer must not be loaded, so it never delivers.
+	_, err = js.ConsumerInfo("TEST", "dur")
+	require_Error(t, err, nats.ErrConsumerNotFound)
+	// It's also removed, so recreating it doesn't reuse the config.
+	_, err = os.Stat(filepath.Join(sd, "$G", streamsDir, "TEST", consumerDir, "dur"))
+	require_True(t, os.IsNotExist(err))
+
+	// A restore must also reject it.
+	require_NoError(t, js.DeleteStream("TEST"))
+	_, err = s.GlobalAccount().RestoreStreamV2(&scfg, bytes.NewReader(snapshot))
+	require_Error(t, err)
+	require_Contains(t, err.Error(), NewJSConsumerInvalidDeliverSubjectError().Error())
+}
+
+func TestJetStreamAccountUsageConcurrentStreams(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	const numStreams, numMsgs = 8, 1000
+	acc := s.GlobalAccount()
+	msets := make([]*stream, numStreams)
+	for i := range msets {
+		mset, err := acc.addStream(&StreamConfig{
+			Name:     fmt.Sprintf("S%d", i),
+			Subjects: []string{fmt.Sprintf("s.%d", i)},
+			Storage:  MemoryStorage,
+			// Also removes messages, so usage goes both up and down.
+			MaxMsgs: numMsgs / 2,
+		})
+		require_NoError(t, err)
+		msets[i] = mset
+	}
+
+	// Store from one goroutine per stream, so all streams update the account usage concurrently.
+	payload := make([]byte, 128)
+	var wg sync.WaitGroup
+	for i, mset := range msets {
+		wg.Add(1)
+		go func(subj string, mset *stream) {
+			defer wg.Done()
+			for range numMsgs {
+				if err := mset.processJetStreamMsg(subj, _EMPTY_, nil, payload, 0, 0, nil, false, true); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}(fmt.Sprintf("s.%d", i), mset)
+	}
+	wg.Wait()
+
+	var stored uint64
+	for _, mset := range msets {
+		state := mset.state()
+		require_Equal(t, state.Msgs, numMsgs/2)
+		stored += state.Bytes
+	}
+	require_Equal(t, acc.JetStreamUsage().Memory, stored)
+}
+
+func TestJetStreamDirectGetGenHeader(t *testing.T) {
+	ts := time.Unix(0, 1731200000123456789).UTC().Format(time.RFC3339Nano)
+	for _, hdr := range [][]byte{
+		[]byte("NATS/1.0\r\nNats-Msg-Id: abcdef\r\n\r\n"),
+		[]byte("NATS/1.0\r\nNats-TTL: 1h\r\nX: a b  c\r\n\r\n"),
+		[]byte("NATS/1.0 408 Request Timeout\r\n\r\n"),
+		[]byte("NATS/1.0\r\n\r\n"),
+		[]byte("\r\n"),
+	} {
+		orig := copyBytes(hdr)
+		// What chaining genHeader per key produces.
+		want := copyBytes(hdr)
+		want = genHeader(want, JSStream, "S")
+		want = genHeader(want, JSSubject, "foo.bar")
+		want = genHeader(want, JSSequence, "22")
+		want = genHeader(want, JSTimeStamp, ts)
+		require_Equal(t, string(genDirectGetHeader(hdr, dg, "S", "foo.bar", uint64(22), ts)), string(want))
+		want = genHeader(want, JSNumPending, "10")
+		want = genHeader(want, JSLastSequence, "21")
+		require_Equal(t, string(genDirectGetHeader(hdr, dgb, "S", "foo.bar", uint64(22), ts, uint64(10), uint64(21))), string(want))
+		// The stored header must not be modified.
+		require_Equal(t, string(hdr), string(orig))
+	}
 }
