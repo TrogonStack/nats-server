@@ -112,6 +112,16 @@ func reauthID(token string) (string, error) {
 	return id, nil
 }
 
+// Each REAUTH has its own result. A late callback must never write to
+// another request for the same login.
+type reauthCallout struct {
+	binding                     *calloutBinding
+	code                        int
+	grant                       *NkeyUser
+	claims                      *jwt.UserClaims
+	calloutClaims, targetClaims uint64
+}
+
 func (s *Server) reauthorizeClient(cid uint64, id string) *ApiError {
 	missing := &ApiError{Code: http.StatusNotFound, Description: "No matching client login"}
 	c := s.getClient(cid)
@@ -131,14 +141,15 @@ func (s *Server) reauthorizeClient(cid uint64, id string) *ApiError {
 	b.pending = make(chan struct{})
 	c.mu.Unlock()
 
-	code, _ := s.runAuthCallout(c, s.getOpts(), b.proxyRequired, b.trustedProxy, _EMPTY_, b)
+	req := &reauthCallout{binding: b, code: http.StatusServiceUnavailable}
+	authorized, _ := s.runAuthCallout(c, s.getOpts(), b.proxyRequired, b.trustedProxy, _EMPTY_, req)
 	c.mu.Lock()
 	if c.reauth != b || c.isClosed() || c.authDeadlinePassed() {
 		c.mu.Unlock()
 		return missing
 	}
 	b.pending = nil
-	if code == 0 {
+	if authorized {
 		c.mu.Unlock()
 		return nil
 	}
@@ -148,7 +159,7 @@ func (s *Server) reauthorizeClient(cid uint64, id string) *ApiError {
 	c.mu.Unlock()
 	c.closeConnection(AuthenticationViolation)
 	var description string
-	switch code {
+	switch req.code {
 	case http.StatusForbidden:
 		description = "Authorization service denied access"
 	case http.StatusServiceUnavailable:
@@ -158,7 +169,7 @@ func (s *Server) reauthorizeClient(cid uint64, id string) *ApiError {
 	default:
 		description = "Invalid authorization response"
 	}
-	return &ApiError{Code: code, Description: description}
+	return &ApiError{Code: req.code, Description: description}
 }
 
 // Lock should be held.
@@ -172,30 +183,25 @@ func (a *Account) calloutClaimsCurrent(claimGen, signerGen uint64) bool {
 	return a.claimGen == claimGen && a.signerGen == signerGen && !a.IsExpired() && !a.removed.Load()
 }
 
-func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequired, trustedProxy bool, ujwt string) (bool, string) {
-	code, reason := s.runAuthCallout(c, opts, proxyRequired, trustedProxy, ujwt, nil)
-	if code == http.StatusBadGateway || code == http.StatusForbidden {
-		c.authViolation()
-		s.Warnf(reason)
-	}
-	return code == 0, reason
+// Process a callout on this client's behalf.
+func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequired, trustedProxy bool, ujwt string) (authorized bool, errStr string) {
+	return s.runAuthCallout(c, opts, proxyRequired, trustedProxy, ujwt, nil)
 }
 
-func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trustedProxy bool, ujwt string, binding *calloutBinding) (int, string) {
-	var errStr string
+func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trustedProxy bool, ujwt string, reauth *reauthCallout) (authorized bool, errStr string) {
 	isOperatorMode := s.isOperatorMode()
 
 	// this is the account the user connected in, or the one running the callout
 	var acc *Account
-	if binding != nil {
+	if reauth != nil {
 		var err error
-		acc, err = s.LookupAccount(binding.account)
+		acc, err = s.LookupAccount(reauth.binding.account)
 		if err != nil || (isOperatorMode && !acc.hasExternalAuth()) ||
-			(!isOperatorMode && (opts.AuthCallout == nil || opts.AuthCallout.Account != binding.account)) {
-			return http.StatusServiceUnavailable, "Auth callout unavailable"
+			(!isOperatorMode && (opts.AuthCallout == nil || opts.AuthCallout.Account != reauth.binding.account)) {
+			return false, "Auth callout unavailable"
 		}
 		if !acc.SubscriptionInterest(AuthCalloutSubject) && !s.hasGatewayInterest(acc.Name, AuthCalloutSubject) {
-			return http.StatusServiceUnavailable, "No auth callout responder"
+			return false, "No auth callout responder"
 		}
 	} else if !isOperatorMode && opts.AuthCallout != nil && opts.AuthCallout.Account != _EMPTY_ {
 		aname := opts.AuthCallout.Account
@@ -204,14 +210,14 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		if err != nil {
 			errStr = fmt.Sprintf("No valid account %q for auth callout request: %v", aname, err)
 			s.Warnf(errStr)
-			return http.StatusServiceUnavailable, errStr
+			return false, errStr
 		}
 	} else {
 		acc = c.acc
 		if isOperatorMode && !acc.hasExternalAuth() {
 			errStr = fmt.Sprintf("%s not mapped to an external authorization account", c.kindString())
 			s.Warnf(errStr)
-			return http.StatusServiceUnavailable, errStr
+			return false, errStr
 		}
 	}
 	if acc == nil {
@@ -219,7 +225,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		// hand rolled creds on leafnode became crasher here
 		errStr = fmt.Sprintf("%s not mapped to a callout account", c.kindString())
 		s.Warnf(errStr)
-		return http.StatusServiceUnavailable, errStr
+		return false, errStr
 	}
 
 	// Check if we have been requested to encrypt.
@@ -237,7 +243,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		if xkp, xkey = s.serverXKeyFor(pubAccXKey); xkp == nil {
 			errStr = fmt.Sprintf("auth callout not available for account %q", acc.Name)
 			s.Warnf(errStr)
-			return http.StatusServiceUnavailable, errStr
+			return false, errStr
 		}
 	}
 
@@ -270,7 +276,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 	if err != nil {
 		errStr = fmt.Sprintf("Auth callout not available for account %q: %v", acc.Name, err)
 		s.Warnf(errStr)
-		return http.StatusServiceUnavailable, errStr
+		return false, errStr
 	}
 
 	// Create a one-time classical Ed25519 keypair for the user. We will expect its
@@ -286,19 +292,19 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		s.mu.RUnlock()
 		errStr = "Authorization callout not available, eventing shut down"
 		s.Debugf(errStr)
-		return http.StatusServiceUnavailable, errStr
+		return false, errStr
 	}
 	reply := s.newRespInbox()
 	s.mu.RUnlock()
-	respCh := make(chan []byte, 1)
+	respCh := make(chan string, 1)
 	var id string
 	var denied bool
 	var replied atomic.Bool
 	var raccGen, targetGen uint64
-	var calloutClaims, targetClaims uint64
 
-	decodeResponse := func(msg []byte) (*jwt.UserClaims, string, error) {
+	decodeResponse := func(rc *client, rmsg []byte, acc *Account) (*jwt.UserClaims, string, error) {
 		account := acc.Name
+		_, msg := rc.msgParts(rmsg)
 
 		// This signals not authorized.
 		// Since this is an account subscription will always have "\r\n".
@@ -390,7 +396,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		}
 
 		id, err = reauthID(string(msg))
-		if err != nil || (binding != nil && id != binding.id) || (binding == nil && id != _EMPTY_ && id != pub) {
+		if err != nil || (reauth != nil && id != reauth.binding.id) || (reauth == nil && id != _EMPTY_ && id != pub) {
 			return nil, _EMPTY_, errors.New("invalid auth callout reauth_id")
 		}
 
@@ -417,7 +423,9 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 				return nil, _EMPTY_, fmt.Errorf("no valid account %q for auth callout response on account %q: %v", uIssuerAcc, account, lerr)
 			}
 			targetAcc.mu.RLock()
-			targetClaims = targetAcc.claimGen
+			if reauth != nil {
+				reauth.targetClaims = targetAcc.claimGen
+			}
 			tIssuer := targetAcc.Issuer
 			tClaimAlg := targetAcc.claimAlg
 			tClaimJWT := targetAcc.claimJWT
@@ -553,11 +561,136 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		return targetAcc, nil
 	}
 
-	processReply := func(_ *subscription, rc *client, _ *Account, _, _ string, rmsg []byte) {
-		if replied.CompareAndSwap(false, true) {
-			_, msg := rc.msgParts(rmsg)
-			respCh <- copyBytes(msg)
+	reject := func(reason string) {
+		if reauth == nil {
+			c.authViolation()
 		}
+		respCh <- reason
+	}
+
+	processReply := func(_ *subscription, rc *client, racc *Account, subject, reply string, rmsg []byte) {
+		// Only handle the first reply, later ones would block on respCh or override the result.
+		if !replied.CompareAndSwap(false, true) {
+			return
+		}
+		if reauth != nil {
+			racc.mu.RLock()
+			reauth.calloutClaims = racc.claimGen
+			racc.mu.RUnlock()
+			if trustedProxy {
+				c.mu.Lock()
+				sig := c.opts.ProxySig
+				c.mu.Unlock()
+				_, trustedProxy = s.checkProxySignature(c, opts, sig, false)
+			}
+		}
+		arc, userAlg, err := decodeResponse(rc, rmsg, racc)
+		if err != nil {
+			reject(titleCase(err.Error()))
+			return
+		}
+		// If the caller had established that the user should go through a proxy,
+		// or if the `arc` JWT requires it, and we don't have a trusted proxy,
+		// reject the connection.
+		if (proxyRequired || arc.ProxyRequired) && !trustedProxy {
+			err = ErrAuthProxyRequired
+			if reauth == nil {
+				c.setAuthError(err)
+			}
+			reject(titleCase(err.Error()))
+			return
+		}
+		vr := jwt.CreateValidationResults()
+		arc.Validate(vr)
+		if len(vr.Issues) > 0 {
+			reject(fmt.Sprintf("Error validating user JWT: %v", vr.Issues[0]))
+			return
+		}
+
+		// Make sure that the user is what we requested.
+		if arc.Subject != pub {
+			reject(fmt.Sprintf("Expected authorized user of %q but got %q on account %q", pub, arc.Subject, racc.Name))
+			return
+		}
+
+		targetAcc, err := assignAccountAndPermissions(arc, racc.Name)
+		if err != nil {
+			reject(titleCase(err.Error()))
+			return
+		}
+
+		// Checked after the scoped template, which may restrict connection types.
+		expiration, allowedConnTypes, err := getExpirationAndAllowedConnections(arc, racc.Name)
+		if err != nil {
+			reject(titleCase(err.Error()))
+			return
+		}
+
+		// The scoped template may have introduced a proxy requirement.
+		if arc.ProxyRequired && !trustedProxy {
+			err = ErrAuthProxyRequired
+			if reauth == nil {
+				c.setAuthError(err)
+			}
+			reject(titleCase(err.Error()))
+			return
+		}
+
+		if reauth != nil {
+			// Only the waiting request may apply a grant. The callback
+			// can finish after timeout, disconnect or a new CONNECT.
+			reauth.grant = buildInternalNkeyUser(arc, allowedConnTypes, targetAcc)
+			reauth.grant.jwtAlg = userAlg
+			reauth.claims = arc
+			respCh <- _EMPTY_
+			return
+		}
+
+		// the JWT is cleared, because if in operator mode it may hold the JWT
+		// for the bearer token that connected to the callout if in operator mode
+		// the permissions are already set on the client, this prevents a decode
+		// on c.RegisterNKeyUser which would have wrong values
+		c.mu.Lock()
+		c.opts.JWT = _EMPTY_
+		c.mu.Unlock()
+
+		// Build internal user and bind to the targeted account.
+		nkuser := buildInternalNkeyUser(arc, allowedConnTypes, targetAcc)
+		nkuser.jwtAlg = userAlg
+		if err := c.RegisterNkeyUser(nkuser); err != nil {
+			c.authViolation()
+			respCh <- fmt.Sprintf("Could not register auth callout user: %v", err)
+			return
+		}
+		if isOperatorMode {
+			if !racc.signersUnchangedSince(raccGen) || !targetAcc.signersUnchangedSince(targetGen) {
+				c.authViolation()
+				respCh <- "Auth callout signing keys changed during the callout"
+				return
+			}
+		}
+
+		c.mu.Lock()
+		c.flags.set(authCallout)
+		// Clear sentinel pubKey unconditionally so allowed_algorithms reload does not
+		// mistake the sentinel's classical subject for an NKey-authenticated user.
+		c.pubKey = _EMPTY_
+		// See if the response wants to override the username.
+		if arc.Name != _EMPTY_ {
+			c.opts.Username = arc.Name
+			// Clear any others.
+			c.opts.Nkey = _EMPTY_
+			c.opts.Token = _EMPTY_
+		}
+		// Carry the user's tags and name onto the client, as with regular JWT auth.
+		c.tags = arc.Tags
+		c.nameTag = arc.Name
+		c.mu.Unlock()
+
+		// Check if we need to set an auth timer if the user jwt expires.
+		c.setExpiration(arc.Claims(), expiration)
+
+		respCh <- _EMPTY_
 	}
 
 	// create a subscription to receive a response from the authcallout
@@ -565,7 +698,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 	if err != nil {
 		errStr = fmt.Sprintf("Error setting up reply subscription for auth request: %v", err)
 		s.Warnf(errStr)
-		return http.StatusServiceUnavailable, errStr
+		return false, errStr
 	}
 	defer acc.unsubscribeInternal(sub)
 
@@ -603,21 +736,62 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 	claim.Expires = time.Now().Add(time.Duration(authTimeout)).UTC().Unix()
 
 	// Grab client info for the request.
-	var b string
-	var canceled <-chan struct{}
-	if binding != nil {
-		canceled = binding.pending
-		claim.ClientInformation.ID = c.cid
-		b, err = encodeReauthRequest(claim, reqKP, binding.id)
-	} else {
-		c.fillAuthCalloutRequest(claim, ujwt)
-		b, err = claim.Encode(reqKP)
+	c.mu.Lock()
+	if reauth == nil {
+		c.fillClientInfo(&claim.ClientInformation)
+		c.fillConnectOpts(&claim.ConnectOptions, ujwt)
+		// If we have a sig in the client opts, fill in nonce.
+		if claim.ConnectOptions.SignedNonce != _EMPTY_ {
+			claim.ClientInformation.Nonce = string(c.nonce)
+		}
 	}
 
+	// TLS
+	if reauth == nil && c.flags.isSet(handshakeComplete) && c.nc != nil {
+		var ct jwt.ClientTLS
+		conn := c.nc.(*tls.Conn)
+		cs := conn.ConnectionState()
+		ct.Version = tlsVersion(cs.Version)
+		ct.Cipher = tls.CipherSuiteName(cs.CipherSuite)
+		// Check verified chains.
+		for _, vs := range cs.VerifiedChains {
+			var certs []string
+			for _, c := range vs {
+				blk := &pem.Block{
+					Type:  "CERTIFICATE",
+					Bytes: c.Raw,
+				}
+				certs = append(certs, string(pem.EncodeToMemory(blk)))
+			}
+			ct.VerifiedChains = append(ct.VerifiedChains, certs)
+		}
+		// If we do not have verified chains put in peer certs.
+		if len(ct.VerifiedChains) == 0 {
+			for _, c := range cs.PeerCertificates {
+				blk := &pem.Block{
+					Type:  "CERTIFICATE",
+					Bytes: c.Raw,
+				}
+				ct.Certs = append(ct.Certs, string(pem.EncodeToMemory(blk)))
+			}
+		}
+		claim.TLS = &ct
+	}
+	c.mu.Unlock()
+
+	var b string
+	var canceled <-chan struct{}
+	if reauth != nil {
+		canceled = reauth.binding.pending
+		claim.ClientInformation.ID = c.cid
+		b, err = encodeReauthRequest(claim, reqKP, reauth.binding.id)
+	} else {
+		b, err = claim.Encode(reqKP)
+	}
 	if err != nil {
 		errStr = fmt.Sprintf("Error encoding auth request claim on account %q: %v", acc.Name, err)
 		s.Warnf(errStr)
-		return http.StatusServiceUnavailable, errStr
+		return false, errStr
 	}
 	req := []byte(b)
 	var hdr []byte
@@ -628,7 +802,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		if err != nil {
 			errStr = fmt.Sprintf("Error encrypting auth request claim on account %q: %v", acc.Name, err)
 			s.Warnf(errStr)
-			return http.StatusServiceUnavailable, errStr
+			return false, errStr
 		}
 		hdr = genHeader(hdr, AuthRequestXKeyHeader, xkey)
 	}
@@ -637,139 +811,59 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 	if err := s.sendInternalAccountMsgWithReply(acc, AuthCalloutSubject, reply, hdr, req, false); err != nil {
 		errStr = fmt.Sprintf("Error sending authorization request: %v", err)
 		s.Debugf(errStr)
-		return http.StatusServiceUnavailable, errStr
+		return false, errStr
 	}
-	var msg []byte
 	select {
-	case msg = <-respCh:
-	case <-canceled:
-		return http.StatusNotFound, "Client login ended"
-	case <-time.After(authTimeout):
-		s.Debugf("Authorization callout response not received in time on account %q", acc.Name)
-		return http.StatusGatewayTimeout, _EMPTY_
-	}
-
-	if binding != nil {
-		acc.mu.RLock()
-		calloutClaims = acc.claimGen
-		acc.mu.RUnlock()
-		if trustedProxy {
+	case errStr = <-respCh:
+		if reauth != nil {
+			if denied {
+				reauth.code = http.StatusForbidden
+				return false, errStr
+			}
+			if reauth.grant == nil || reauth.apply(c, opts, acc, raccGen, targetGen) != nil {
+				reauth.code = http.StatusBadGateway
+				return false, errStr
+			}
+			return true, _EMPTY_
+		}
+		if authorized = errStr == _EMPTY_; !authorized {
+			s.Warnf(errStr)
+		} else if id != _EMPTY_ && c.kind == CLIENT && !c.isMqtt() {
 			c.mu.Lock()
-			sig := c.opts.ProxySig
+			if !c.isClosed() {
+				c.reauth = &calloutBinding{id: id, account: acc.Name, proxyRequired: proxyRequired, trustedProxy: trustedProxy}
+			}
 			c.mu.Unlock()
-			_, trustedProxy = s.checkProxySignature(c, opts, sig, false)
 		}
-	}
-	arc, userAlg, err := decodeResponse(msg)
-	if err != nil {
-		if denied {
-			return http.StatusForbidden, titleCase(err.Error())
+	case <-canceled:
+		return false, "Client login ended"
+	case <-time.After(authTimeout):
+		if reauth != nil {
+			reauth.code = http.StatusGatewayTimeout
 		}
-		return http.StatusBadGateway, titleCase(err.Error())
+		s.Debugf(fmt.Sprintf("Authorization callout response not received in time on account %q", acc.Name))
 	}
-	// If the caller had established that the user should go through a proxy,
-	// or if the `arc` JWT requires it, and we don't have a trusted proxy,
-	// reject the connection.
-	if (proxyRequired || arc.ProxyRequired) && !trustedProxy {
-		err = ErrAuthProxyRequired
-		if binding == nil {
-			c.setAuthError(err)
+
+	return authorized, errStr
+}
+
+func (r *reauthCallout) apply(c *client, opts *Options, acc *Account, raccGen, targetGen uint64) error {
+	targetAcc := r.grant.Account
+	isOperatorMode := c.srv.isOperatorMode()
+	deny := targetAcc.hasExternalAuth() || (!isOperatorMode && targetAcc == acc)
+	return c.applyAuthorization(r.grant, r.binding, deny, func() error {
+		if c.authDeadlinePassed() || c.srv.getOpts() != opts {
+			return ErrAuthentication
 		}
-		return http.StatusBadGateway, titleCase(err.Error())
-	}
-	vr := jwt.CreateValidationResults()
-	arc.Validate(vr)
-	if len(vr.Issues) > 0 {
-		return http.StatusBadGateway, fmt.Sprintf("Error validating user JWT: %v", vr.Issues[0])
-	}
-
-	// Make sure that the user is what we requested.
-	if arc.Subject != pub {
-		return http.StatusBadGateway, fmt.Sprintf("Expected authorized user of %q but got %q on account %q", pub, arc.Subject, acc.Name)
-	}
-
-	targetAcc, err := assignAccountAndPermissions(arc, acc.Name)
-	if err != nil {
-		return http.StatusBadGateway, titleCase(err.Error())
-	}
-
-	// Checked after the scoped template, which may restrict connection types.
-	expiration, allowedConnTypes, err := getExpirationAndAllowedConnections(arc, acc.Name)
-	if err != nil {
-		return http.StatusBadGateway, titleCase(err.Error())
-	}
-
-	// The scoped template may have introduced a proxy requirement.
-	if arc.ProxyRequired && !trustedProxy {
-		err = ErrAuthProxyRequired
-		if binding == nil {
-			c.setAuthError(err)
+		// A claim update can change default permissions or placement
+		// without changing either account's signing keys.
+		if isOperatorMode && (!acc.hasExternalAuth() ||
+			targetAcc.checkUserRevoked(r.claims.Subject, r.claims.IssuedAt) || (r.claims.BearerToken && targetAcc.failBearer()) ||
+			!acc.calloutClaimsCurrent(r.calloutClaims, raccGen) || !targetAcc.calloutClaimsCurrent(r.targetClaims, targetGen)) {
+			return ErrAuthentication
 		}
-		return http.StatusBadGateway, titleCase(err.Error())
-	}
-
-	nkuser := buildInternalNkeyUser(arc, allowedConnTypes, targetAcc)
-	nkuser.jwtAlg = userAlg
-	if binding != nil {
-		deny := targetAcc.hasExternalAuth() || (!isOperatorMode && targetAcc == acc)
-		err := c.applyAuthorization(nkuser, binding, deny, func() error {
-			if c.authDeadlinePassed() || s.getOpts() != opts {
-				return ErrAuthentication
-			}
-			// A claim update can change default permissions or placement
-			// without changing either account's signing keys.
-			if isOperatorMode && (!acc.hasExternalAuth() ||
-				targetAcc.checkUserRevoked(arc.Subject, arc.IssuedAt) || (arc.BearerToken && targetAcc.failBearer()) ||
-				!acc.calloutClaimsCurrent(calloutClaims, raccGen) || !targetAcc.calloutClaimsCurrent(targetClaims, targetGen)) {
-				return ErrAuthentication
-			}
-			return c.shortenAuthDeadline(arc)
-		})
-		if err != nil {
-			return http.StatusBadGateway, err.Error()
-		}
-		return 0, _EMPTY_
-	}
-
-	// the JWT is cleared, because if in operator mode it may hold the JWT
-	// for the bearer token that connected to the callout if in operator mode
-	// the permissions are already set on the client, this prevents a decode
-	// on c.RegisterNKeyUser which would have wrong values
-	c.mu.Lock()
-	c.opts.JWT = _EMPTY_
-	c.mu.Unlock()
-
-	// Build internal user and bind to the targeted account.
-	if err := c.RegisterNkeyUser(nkuser); err != nil {
-		return http.StatusBadGateway, fmt.Sprintf("Could not register auth callout user: %v", err)
-	}
-	if isOperatorMode {
-		if !acc.signersUnchangedSince(raccGen) || !targetAcc.signersUnchangedSince(targetGen) {
-			return http.StatusBadGateway, "Auth callout signing keys changed during the callout"
-		}
-	}
-
-	c.mu.Lock()
-	c.flags.set(authCallout)
-	// Clear sentinel pubKey unconditionally so allowed_algorithms reload does not
-	// mistake the sentinel's classical subject for an NKey-authenticated user.
-	c.pubKey = _EMPTY_
-	// See if the response wants to override the username.
-	if arc.Name != _EMPTY_ {
-		c.opts.Username = arc.Name
-		// Clear any others.
-		c.opts.Nkey = _EMPTY_
-		c.opts.Token = _EMPTY_
-	}
-	// Carry the user's tags and name onto the client, as with regular JWT auth.
-	c.tags = arc.Tags
-	c.nameTag = arc.Name
-	c.setExpirationLocked(arc.Claims(), expiration)
-	if id != _EMPTY_ && c.kind == CLIENT && !c.isMqtt() && !c.isClosed() {
-		c.reauth = &calloutBinding{id: id, account: acc.Name, proxyRequired: proxyRequired, trustedProxy: trustedProxy}
-	}
-	c.mu.Unlock()
-	return 0, _EMPTY_
+		return c.shortenAuthDeadline(r.claims)
+	})
 }
 
 // Reauthorization can shorten the login deadline but cannot renew it.
@@ -809,46 +903,6 @@ func (c *client) denyAuthCalloutSubjects(authUser bool) {
 	}
 	// Callout users must not see or answer other users' requests and replies.
 	c.mergeDenyPermissions(both, []string{AuthCalloutSubject, authCalloutReplySubjects})
-}
-
-func (c *client) fillAuthCalloutRequest(claim *jwt.AuthorizationRequestClaims, ujwt string) {
-	c.mu.Lock()
-	c.fillClientInfo(&claim.ClientInformation)
-	c.fillConnectOpts(&claim.ConnectOptions, ujwt)
-	if claim.ConnectOptions.SignedNonce != _EMPTY_ {
-		claim.ClientInformation.Nonce = string(c.nonce)
-	}
-	if c.flags.isSet(handshakeComplete) && c.nc != nil {
-		var ct jwt.ClientTLS
-		conn := c.nc.(*tls.Conn)
-		cs := conn.ConnectionState()
-		ct.Version = tlsVersion(cs.Version)
-		ct.Cipher = tls.CipherSuiteName(cs.CipherSuite)
-		// Check verified chains.
-		for _, vs := range cs.VerifiedChains {
-			var certs []string
-			for _, c := range vs {
-				blk := &pem.Block{
-					Type:  "CERTIFICATE",
-					Bytes: c.Raw,
-				}
-				certs = append(certs, string(pem.EncodeToMemory(blk)))
-			}
-			ct.VerifiedChains = append(ct.VerifiedChains, certs)
-		}
-		// If we do not have verified chains put in peer certs.
-		if len(ct.VerifiedChains) == 0 {
-			for _, c := range cs.PeerCertificates {
-				blk := &pem.Block{
-					Type:  "CERTIFICATE",
-					Bytes: c.Raw,
-				}
-				ct.Certs = append(ct.Certs, string(pem.EncodeToMemory(blk)))
-			}
-		}
-		claim.TLS = &ct
-	}
-	c.mu.Unlock()
 }
 
 // Fill in client information for the request.

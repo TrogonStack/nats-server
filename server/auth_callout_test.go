@@ -1464,6 +1464,41 @@ func TestJWTRefreshRejectsDelegatedAuthentication(t *testing.T) {
 	require_Equal(t, callouts.Load(), uint32(1))
 }
 
+func TestAuthCalloutLoginTimeoutDuringAccountLookup(t *testing.T) {
+	targetKey, targetID := createKey(t)
+	resolver := newBlockingFetchAccResolver(targetID)
+	f := newJWTRefreshFixtureWithOptions(t, nil, func(opts *Options) {
+		opts.AuthTimeout = 0.5
+		opts.AccountResolver = resolver
+	})
+	authKey, authID := createKey(t)
+	serviceUser := jwt.NewUserClaims("auth-service")
+	creds := createUserCredsEx(t, serviceUser, authKey)
+	auth := jwt.NewAccountClaims(authID)
+	auth.EnableExternalAuthorization(serviceUser.Subject)
+	auth.Authorization.AllowedAccounts.Add(targetID)
+	require_NoError(t, resolver.Store(authID, encodeClaim(t, auth, authID)))
+	service := natsConnect(t, f.server.ClientURL(), creds, nats.NoReconnect())
+	defer service.Close()
+	requests := natsSubSync(t, service, AuthCalloutSubject)
+	natsFlush(t, service)
+
+	c := f.dial()
+	c.write(fmt.Sprintf("CONNECT {\"jwt\":%q}\r\n", createBasicAccountBearer(t, authKey)))
+	m := natsNexMsg(t, requests, time.Second)
+	user, server, _, _, _ := decodeAuthRequest(t, m.Data)
+	resp := jwt.NewAuthorizationResponseClaims(user)
+	resp.Audience = server.ID
+	resp.Jwt = createAuthUser(t, user, "", targetID, "", targetKey, 0, nil)
+	token, err := resp.Encode(authKey)
+	require_NoError(t, err)
+	gate := resolver.blocked[targetID]
+	defer close(gate.release)
+	require_NoError(t, m.Respond([]byte(token)))
+	require_ChanRead(t, gate.fetching, time.Second)
+	require_Contains(t, c.readFrame().error, "Authorization Violation")
+}
+
 func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 	_, spub := createKey(t)
 	sysClaim := jwt.NewAccountClaims(spub)
