@@ -1464,6 +1464,41 @@ func TestJWTRefreshRejectsDelegatedAuthentication(t *testing.T) {
 	require_Equal(t, callouts.Load(), uint32(1))
 }
 
+func TestAuthCalloutLoginTimeoutDuringAccountLookup(t *testing.T) {
+	targetKey, targetID := createKey(t)
+	resolver := newBlockingFetchAccResolver(targetID)
+	f := newJWTRefreshFixtureWithOptions(t, nil, func(opts *Options) {
+		opts.AuthTimeout = 0.5
+		opts.AccountResolver = resolver
+	})
+	authKey, authID := createKey(t)
+	serviceUser := jwt.NewUserClaims("auth-service")
+	creds := createUserCredsEx(t, serviceUser, authKey)
+	auth := jwt.NewAccountClaims(authID)
+	auth.EnableExternalAuthorization(serviceUser.Subject)
+	auth.Authorization.AllowedAccounts.Add(targetID)
+	require_NoError(t, resolver.Store(authID, encodeClaim(t, auth, authID)))
+	service := natsConnect(t, f.server.ClientURL(), creds, nats.NoReconnect())
+	defer service.Close()
+	requests := natsSubSync(t, service, AuthCalloutSubject)
+	natsFlush(t, service)
+
+	c := f.dial()
+	c.write(fmt.Sprintf("CONNECT {\"jwt\":%q}\r\n", createBasicAccountBearer(t, authKey)))
+	m := natsNexMsg(t, requests, time.Second)
+	user, server, _, _, _ := decodeAuthRequest(t, m.Data)
+	resp := jwt.NewAuthorizationResponseClaims(user)
+	resp.Audience = server.ID
+	resp.Jwt = createAuthUser(t, user, "", targetID, "", targetKey, 0, nil)
+	token, err := resp.Encode(authKey)
+	require_NoError(t, err)
+	gate := resolver.blocked[targetID]
+	defer close(gate.release)
+	require_NoError(t, m.Respond([]byte(token)))
+	require_ChanRead(t, gate.fetching, time.Second)
+	require_Contains(t, c.readFrame().error, "Authorization Violation")
+}
+
 func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 	_, spub := createKey(t)
 	sysClaim := jwt.NewAccountClaims(spub)
@@ -6488,4 +6523,462 @@ func TestAuthCalloutAltServerIDInIDZ(t *testing.T) {
 	require_Equal(t, id.ID, s.ID())
 	require_Len(t, len(id.AltIDs), 1)
 	require_Equal(t, id.AltIDs[0], altID)
+}
+
+type reauthTest struct {
+	t        *testing.T
+	signer   nkeys.KeyPair
+	auth     *nats.Conn
+	sys      *nats.Conn
+	callouts *nats.Subscription
+	target   *jwtRefreshConnection
+	subject  string
+}
+
+func newReauthTest(t *testing.T, transport string) *reauthTest {
+	t.Helper()
+	signer, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	issuer, err := signer.PublicKey()
+	require_NoError(t, err)
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: "127.0.0.1:-1"
+		websocket { listen: "127.0.0.1:-1", no_tls: true, pass_cookie: refresh_jwt }
+		system_account: SYS
+		accounts {
+			AUTH { users: [{user: auth}] }
+			SYS { users: [{user: admin}] }
+			OTHER {}
+		}
+		authorization {
+			timeout: 1s
+			auth_callout {
+				issuer: %s
+				account: AUTH
+				auth_users: [auth, admin]
+			}
+		}
+	`, issuer))
+	s, _ := RunServerWithConfig(conf)
+	t.Cleanup(s.Shutdown)
+	auth := natsConnect(t, s.ClientURL(), nats.UserInfo("auth", ""))
+	t.Cleanup(auth.Close)
+	sys := natsConnect(t, s.ClientURL(), nats.UserInfo("admin", ""))
+	t.Cleanup(sys.Close)
+	callouts := natsSubSync(t, auth, AuthCalloutSubject)
+	natsFlush(t, auth)
+	target := jwtRefreshTransportConnect(t, &jwtRefreshFixture{t: t, server: s}, transport, nats.NewInbox())
+	return &reauthTest{t: t, signer: signer, auth: auth, sys: sys, callouts: callouts, target: target}
+}
+
+func (f *reauthTest) nextCallout(id string) (*nats.Msg, *jwt.AuthorizationRequestClaims) {
+	t := f.t
+	t.Helper()
+	m := natsNexMsg(t, f.callouts, 2*time.Second)
+	req, err := jwt.DecodeAuthorizationRequestClaims(string(m.Data))
+	require_NoError(t, err)
+	got, err := reauthID(string(m.Data))
+	require_NoError(t, err)
+	require_Equal(t, got, id)
+	require_Equal(t, req.ClientInformation.ID, f.target.info.CID)
+	require_Equal(t, req.Server.ID, req.Issuer)
+	require_Equal(t, req.Audience, AuthRequestSubject)
+	if id != "" {
+		require_NotEqual(t, req.UserNkey, id)
+		raw, err := jwt.DecodeGeneric(string(m.Data))
+		require_NoError(t, err)
+		require_Equal(t, raw.Data["reauth_id"], any(id))
+		_, hasCredentials := raw.Data["connect_opts"]
+		require_False(t, hasCredentials)
+		opts := req.ConnectOptions
+		require_True(t, opts.Password == "" && opts.Token == "" && opts.JWT == "" && opts.SignedNonce == "")
+		require_True(t, req.ClientInformation.Nonce == "")
+	}
+	return m, req
+}
+
+func encodeReauthResponse(resp *jwt.AuthorizationResponseClaims, kp nkeys.KeyPair, id string) (string, error) {
+	claim := jwt.GenericClaims{ClaimsData: resp.ClaimsData, Data: map[string]any{
+		"type":      jwt.AuthorizationResponseClaim,
+		"reauth_id": id,
+		"jwt":       resp.Jwt,
+		"error":     resp.Error,
+	}}
+	return claim.Encode(kp)
+}
+
+func (f *reauthTest) grant(m *nats.Msg, req *jwt.AuthorizationRequestClaims, id string, user *jwt.UserClaims) string {
+	t := f.t
+	t.Helper()
+	resp := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+	resp.Audience = req.Server.ID
+	var err error
+	resp.Jwt, err = user.Encode(f.signer)
+	require_NoError(t, err)
+	var token string
+	if id == "" {
+		token, err = resp.Encode(f.signer)
+	} else {
+		token, err = encodeReauthResponse(resp, f.signer, id)
+	}
+	require_NoError(t, err)
+	require_NoError(t, m.Respond([]byte(token)))
+	return token
+}
+
+func (f *reauthTest) login(optIn bool) string {
+	t := f.t
+	t.Helper()
+	f.target.write("CONNECT {\"user\":\"carol\",\"verbose\":false,\"echo\":true}\r\n")
+	m, req := f.nextCallout("")
+	if _, ws := f.target.conn.(*jwtRefreshWebsocketConn); ws {
+		require_True(t, req.ConnectOptions.Password != "")
+	}
+	f.subject = fmt.Sprintf("$SYS.REQ.SERVER.%s.REAUTH", req.Server.ID)
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	user.Expires = time.Now().Add(time.Hour).Unix()
+	var id string
+	if optIn {
+		id = req.UserNkey
+	}
+	f.grant(m, req, id, user)
+	f.target.requireNoErrors(f.target.command(""))
+	return req.UserNkey
+}
+
+func (f *reauthTest) request(id string) *nats.Subscription {
+	f.t.Helper()
+	return f.requestBody(fmt.Sprintf(`{"cid":%d,"reauth_id":%q}`, f.target.info.CID, id))
+}
+
+func (f *reauthTest) requestBody(body string) *nats.Subscription {
+	f.t.Helper()
+	inbox := nats.NewInbox()
+	sub := natsSubSync(f.t, f.sys, inbox)
+	natsPubReq(f.t, f.sys, f.subject, inbox, []byte(body))
+	return sub
+}
+
+func (f *reauthTest) checkReply(sub *nats.Subscription, code int) {
+	t := f.t
+	t.Helper()
+	m := natsNexMsg(t, sub, 3*time.Second)
+	var data ReauthClientResponse
+	resp := ServerAPIResponse{Data: &data}
+	require_NoError(t, json.Unmarshal(m.Data, &resp))
+	require_NotNil(t, resp.Server)
+	if code != 0 {
+		require_NotNil(t, resp.Error)
+		require_Equal(t, resp.Error.Code, code)
+		require_NotEqual(t, resp.Error.Description, "")
+		require_False(t, data.Applied)
+		return
+	}
+	require_True(t, resp.Error == nil)
+	require_Equal(t, data.CID, f.target.info.CID)
+	require_True(t, data.Applied)
+}
+
+func TestAuthCalloutReauthSilentClient(t *testing.T) {
+	f := newReauthTest(t, "WebSocket")
+	id := f.login(true)
+	c := f.target
+	c.requireNoErrors(c.command("SUB g.42.> removed\r\nSUB g.99.> workers kept\r\n"))
+	before := c.connectionInfo()
+	reply := f.request(id)
+	m, req := f.nextCallout(id)
+	f.checkReply(f.request(id), 409)
+	natsPub(t, f.auth, "g.42.message", []byte("pending"))
+	require_JWTRefreshMessage(t, []jwtRefreshFrame{c.readFrame()}, "removed", "pending")
+
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	user.Sub.Allow.Add("g.99.> workers")
+	user.Pub.Allow.Add("g.99.>")
+	user.Subs = 1
+	f.grant(m, req, id, user)
+	require_NoError(t, m.Respond(nil))
+	f.checkReply(reply, 0)
+	natsPub(t, f.auth, "g.42.message", []byte("revoked"))
+	natsPub(t, f.auth, "g.99.message", []byte("allowed"))
+	removed := c.readFrame()
+	require_JWTRefreshPermissionError(t, []jwtRefreshFrame{removed}, "Subscription", "g.42.>")
+	require_Contains(t, removed.error, `sid "removed"`)
+	require_JWTRefreshMessage(t, []jwtRefreshFrame{c.readFrame()}, "kept", "allowed")
+	after := c.connectionInfo()
+	require_Equal(t, after.Cid, before.Cid)
+	require_Equal(t, after.Start, before.Start)
+	require_Equal(t, after.Account, before.Account)
+	require_Equal(t, after.NumSubs, uint32(1))
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("g.42.message", "denied")), "Publish", "g.42.message")
+	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("g.99.message", "echo")), "kept", "echo")
+	c.requireNoErrors(c.command("UNSUB kept\r\n"))
+	require_JWTRefreshPermissionError(t, c.command("SUB g.42.> denied\r\n"), "Subscription", "g.42.>")
+}
+
+func TestAuthCalloutReauthOneConnection(t *testing.T) {
+	phone := newReauthTest(t, "TCP")
+	id := phone.login(true)
+	browser := *phone
+	browser.target = jwtRefreshTransportConnect(t, phone.target.fixture, "WebSocket", nats.NewInbox())
+	otherID := browser.login(true)
+	require_NotEqual(t, id, otherID)
+	browser.checkReply(browser.request(id), 404)
+	for _, c := range []*jwtRefreshConnection{phone.target, browser.target} {
+		c.requireNoErrors(c.command("SUB g.42 removed\r\nSUB g.99 kept\r\n"))
+	}
+
+	reply := phone.request(id)
+	m, req := phone.nextCallout(id)
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	user.Sub.Deny.Add("g.42")
+	phone.grant(m, req, id, user)
+	phone.checkReply(reply, 0)
+
+	natsPub(t, phone.auth, "g.42", []byte("browser"))
+	natsPub(t, phone.auth, "g.99", []byte("both"))
+	require_Contains(t, phone.target.readFrame().error, `sid "removed"`)
+	require_JWTRefreshMessage(t, []jwtRefreshFrame{browser.target.readFrame()}, "removed", "browser")
+	for _, c := range []*jwtRefreshConnection{phone.target, browser.target} {
+		require_JWTRefreshMessage(t, []jwtRefreshFrame{c.readFrame()}, "kept", "both")
+	}
+}
+
+func TestAuthCalloutReauthBinding(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	unbound := f.login(false)
+	f.checkReply(f.request(unbound), 404)
+	id := f.login(true)
+	f.checkReply(f.request(""), 400)
+	f.checkReply(f.request(unbound), 404)
+	fields := fmt.Sprintf(`"cid":%d,"reauth_id":%q`, f.target.info.CID, id)
+	for _, body := range []string{
+		`{}`, `{"cid":1}`, `{"reauth_id":"x"}`, `{` + fields + `}{}`,
+		`{` + fields + `,"cid":1}`, `{` + fields + `,"reauth_id":"x"}`,
+		`{` + fields + `,"jwt":"x"}`, `{` + fields + `,"permissions":{}}`,
+		`{` + fields + `,"account":"OTHER"}`, `{` + fields + `,"subject":"other"}`,
+	} {
+		f.checkReply(f.requestBody(body), 400)
+	}
+	reply := f.request(id)
+	m, req := f.nextCallout(id)
+	next := f.login(true)
+	require_NotEqual(t, next, id)
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "OTHER"
+	f.grant(m, req, id, user)
+	f.checkReply(reply, 404)
+	f.checkReply(f.request(id), 404)
+	f.target.requireNoErrors(f.target.command(""))
+	require_Equal(t, f.target.connectionInfo().Account, "AUTH")
+}
+
+func TestAuthCalloutReauthReplay(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	id := f.login(true)
+	reply := f.request(id)
+	m, req := f.nextCallout(id)
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	first := f.grant(m, req, id, user)
+	require_NoError(t, m.Respond(nil))
+	f.checkReply(reply, 0)
+
+	reply = f.request(id)
+	m, next := f.nextCallout(id)
+	require_NotEqual(t, next.UserNkey, req.UserNkey)
+	require_NoError(t, m.Respond([]byte(first)))
+	f.checkReply(reply, 502)
+	f.checkReply(f.request(id), 404)
+}
+
+func TestAuthCalloutReauthPendingQueueSub(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	id := f.login(true)
+	reply := f.request(id)
+	m, req := f.nextCallout(id)
+	c := f.target.serverClient()
+	c.mu.Lock()
+	acc := c.acc
+	c.mu.Unlock()
+
+	// Pause the queue SUB between local insertion and route propagation.
+	func() {
+		acc.smu.Lock()
+		defer acc.smu.Unlock()
+		f.target.write("SUB g.42 workers pending\r\n")
+		checkFor(t, time.Second, time.Millisecond, func() error {
+			if !acc.SubscriptionInterest("g.42") {
+				return errors.New("queue subscription missing")
+			}
+			return nil
+		})
+		user := jwt.NewUserClaims(req.UserNkey)
+		user.Audience = "AUTH"
+		user.Sub.Deny.Add("g.42 workers")
+		f.grant(m, req, id, user)
+		checkFor(t, time.Second, time.Millisecond, func() error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.reauth == nil || c.reauth.ready == nil {
+				return errors.New("reauthorization did not wait for the queue subscription")
+			}
+			return nil
+		})
+	}()
+	f.checkReply(reply, 0)
+	require_False(t, acc.SubscriptionInterest("g.42"))
+	require_Contains(t, f.target.readFrame().error, `sid "pending"`)
+}
+
+func TestAuthCalloutReauthRepeatedGrants(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	id := f.login(true)
+	c := f.target
+	c.requireNoErrors(c.command("SUB g.* wildcard\r\nSUB alerts workers alerts\r\n"))
+	last := id
+	reauthorize := func(deny ...string) {
+		t.Helper()
+		reply := f.request(id)
+		m, req := f.nextCallout(id)
+		require_NotEqual(t, req.UserNkey, last)
+		last = req.UserNkey
+		user := jwt.NewUserClaims(req.UserNkey)
+		user.Audience = "AUTH"
+		user.Sub.Deny.Add(deny...)
+		f.grant(m, req, id, user)
+		f.checkReply(reply, 0)
+	}
+	reauthorize("g.42", "alerts workers")
+	removed := c.readFrame()
+	require_Contains(t, removed.error, "Permissions Violation", `using queue "workers"`, `sid "alerts"`)
+	frames := c.command(jwtRefreshPublish("g.42", "hidden") + jwtRefreshPublish("g.99", "visible"))
+	require_Len(t, len(frames), 1)
+	require_JWTRefreshMessage(t, frames, "wildcard", "visible")
+	reauthorize()
+	frames = c.command(jwtRefreshPublish("alerts", "no interest") + jwtRefreshPublish("g.42", "restored"))
+	require_Len(t, len(frames), 1)
+	require_JWTRefreshMessage(t, frames, "wildcard", "restored")
+	require_JWTRefreshPermissionError(t, c.command("SUB $SYS.REQ.USER.AUTH denied\r\n"), "Subscription", AuthCalloutSubject)
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish(AuthCalloutSubject, "denied")), "Publish", AuthCalloutSubject)
+}
+
+func TestAuthCalloutReauthReplyGrants(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	id := f.login(true)
+	c := f.target
+	c.requireNoErrors(c.command("SUB service srv\r\n"))
+	reauthorize := func() {
+		t.Helper()
+		reply := f.request(id)
+		m, req := f.nextCallout(id)
+		user := jwt.NewUserClaims(req.UserNkey)
+		user.Audience = "AUTH"
+		user.Pub.Allow.Add("other")
+		user.Resp = &jwt.ResponsePermission{MaxMsgs: 2, Expires: time.Minute}
+		f.grant(m, req, id, user)
+		f.checkReply(reply, 0)
+	}
+	reauthorize()
+	responses := natsSubSync(t, f.auth, "reply.>")
+	natsPubReq(t, f.auth, "service", "reply.old", []byte("request"))
+	require_Equal(t, c.readFrame().reply, "reply.old")
+	c.requireNoErrors(c.command(jwtRefreshPublish("reply.old", "first")))
+	require_Equal(t, string(natsNexMsg(t, responses, time.Second).Data), "first")
+	reauthorize()
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("reply.old", "second")), "Publish", "reply.old")
+	natsPubReq(t, f.auth, "service", "reply.new", []byte("request"))
+	require_Equal(t, c.readFrame().reply, "reply.new")
+	c.requireNoErrors(c.command(jwtRefreshPublish("reply.new", "fresh")))
+	require_Equal(t, string(natsNexMsg(t, responses, time.Second).Data), "fresh")
+}
+
+func TestAuthCalloutReauthLoginEnds(t *testing.T) {
+	for _, name := range []string{"disconnect", "expiry"} {
+		t.Run(name, func(t *testing.T) {
+			f := newReauthTest(t, "TCP")
+			id := f.login(true)
+			reply := f.request(id)
+			m, req := f.nextCallout(id)
+			if name == "expiry" {
+				c := f.target.serverClient()
+				c.mu.Lock()
+				c.atmr.Reset(0)
+				c.mu.Unlock()
+				require_Contains(t, f.target.readFrame().error, "User Authentication Expired")
+			} else {
+				require_NoError(t, f.target.conn.Close())
+			}
+			f.checkReply(reply, 404)
+			user := jwt.NewUserClaims(req.UserNkey)
+			user.Audience = "AUTH"
+			f.grant(m, req, id, user)
+			f.checkReply(f.request(id), 404)
+		})
+	}
+}
+
+func TestAuthCalloutReauthUnavailable(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	id := f.login(true)
+	natsUnsub(t, f.callouts)
+	natsFlush(t, f.auth)
+	f.checkReply(f.request(id), 503)
+	require_NoError(t, f.target.conn.SetReadDeadline(time.Now().Add(time.Second)))
+	_, err := io.Copy(io.Discard, f.target.reader)
+	require_NoError(t, err)
+}
+
+func TestAuthCalloutReauthFailure(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		code int
+	}{
+		{"denied", 403},
+		{"missing echo", 502},
+		{"wrong echo", 502},
+		{"wrong subject", 502},
+		{"account change", 502},
+		{"subscription limit", 502},
+		{"timeout", 504},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newReauthTest(t, "TCP")
+			id := f.login(true)
+			f.target.requireNoErrors(f.target.command("SUB g.42 a\r\nSUB g.99 b\r\n"))
+			reply := f.request(id)
+			m, req := f.nextCallout(id)
+			user := jwt.NewUserClaims(req.UserNkey)
+			user.Audience = "AUTH"
+			switch test.name {
+			case "denied":
+				resp := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+				resp.Audience, resp.Error = req.Server.ID, "denied"
+				token, err := encodeReauthResponse(resp, f.signer, id)
+				require_NoError(t, err)
+				require_NoError(t, m.Respond([]byte(token)))
+			case "timeout":
+			default:
+				switch test.name {
+				case "missing echo":
+					id = ""
+				case "wrong echo":
+					id = req.UserNkey
+				case "wrong subject":
+					user.Subject = id
+				case "account change":
+					user.Audience = "OTHER"
+				case "subscription limit":
+					user.Subs = 1
+				}
+				f.grant(m, req, id, user)
+			}
+			f.checkReply(reply, test.code)
+			require_NoError(t, f.target.conn.SetReadDeadline(time.Now().Add(time.Second)))
+			_, err := io.Copy(io.Discard, f.target.reader)
+			require_NoError(t, err)
+		})
+	}
 }

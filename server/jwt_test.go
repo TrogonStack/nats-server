@@ -12834,6 +12834,133 @@ func TestJWTOverlappingClaimsUpdatesPreservePendingSignerAndExportEnforcement(t 
 	accB.mu.RUnlock()
 }
 
+func TestJWTAuthCalloutReauthOperator(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		restrict func(*jwt.UserScope)
+	}{
+		{"expiration", nil},
+		{"account change", nil},
+		{"removed signer", nil},
+		{"proxy required", func(s *jwt.UserScope) { s.Template.ProxyRequired = true }},
+		{"source", func(s *jwt.UserScope) { s.Template.Src.Set("192.0.2.0/24") }},
+		{"time window", func(s *jwt.UserScope) {
+			s.Template.Locale = "UTC"
+			s.Template.Times = []jwt.TimeRange{newTimeRange(time.Now().UTC().Add(time.Hour), time.Hour)}
+		}},
+		{"connection type", func(s *jwt.UserScope) { s.Template.AllowedConnectionTypes.Add(jwt.ConnectionTypeWebsocket) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			scope, scopedKey := newScopedRole(t, "app", []string{">"}, []string{">"}, false)
+			if test.restrict != nil {
+				test.restrict(scope)
+			}
+			f := newJWTRefreshFixture(t, func(a *jwt.AccountClaims) {
+				a.SigningKeys.AddScopedSigner(scope)
+			})
+			authKey, authID := createKey(t)
+			serviceUser := jwt.NewUserClaims("auth-service")
+			creds := createUserCredsEx(t, serviceUser, authKey)
+			auth := jwt.NewAccountClaims(authID)
+			auth.EnableExternalAuthorization(serviceUser.Subject)
+			auth.Authorization.AllowedAccounts.Add(f.accountID)
+			auth.Authorization.XKey = curvePublic
+			require_NoError(t, f.server.AccountResolver().Store(authID, encodeClaim(t, auth, authID)))
+			xkey, err := nkeys.FromCurveSeed([]byte(curveSeed))
+			require_NoError(t, err)
+			service := natsConnect(t, f.server.ClientURL(), creds, nats.NoReconnect())
+			defer service.Close()
+			requests := natsSubSync(t, service, AuthCalloutSubject)
+			natsFlush(t, service)
+			sys := natsConnect(t, f.server.ClientURL(), createUserCreds(t, f.server, f.systemKey), nats.NoReconnect())
+			defer sys.Close()
+			c := f.dial()
+			api := reauthTest{t: t, sys: sys, target: c}
+			var id, serverID string
+			respond := func(signer nkeys.KeyPair, expires int64) {
+				t.Helper()
+				m := natsNexMsg(t, requests, time.Second)
+				serverKey := m.Header.Get(AuthRequestXKeyHeader)
+				data, err := xkey.Open(m.Data, serverKey)
+				require_NoError(t, err)
+				user, server, client, opts, _ := decodeAuthRequest(t, data)
+				require_Equal(t, server.XKey, serverKey)
+				require_Equal(t, client.ID, c.info.CID)
+				binding, err := reauthID(string(data))
+				require_NoError(t, err)
+				require_Equal(t, binding, id)
+				if id == "" {
+					id, serverID = user, server.ID
+					require_True(t, opts.JWT != "")
+				} else {
+					require_Equal(t, server.ID, serverID)
+					require_NotEqual(t, user, id)
+					require_True(t, opts.JWT == "" && opts.SignedNonce == "")
+					if test.name == "removed signer" {
+						acc, err := f.server.LookupAccount(f.accountID)
+						require_NoError(t, err)
+						updated := encodeClaim(t, jwt.NewAccountClaims(f.accountID), f.accountID)
+						require_NoError(t, f.server.updateAccountWithClaimJWT(acc, updated))
+						_, known := acc.hasIssuer(scope.Key)
+						require_False(t, known)
+					}
+				}
+				grant := jwt.NewUserClaims(user)
+				grant.Expires = expires
+				if signer == scopedKey {
+					grant.IssuerAccount = f.accountID
+					grant.SetScoped(true)
+				}
+				response := jwt.NewAuthorizationResponseClaims(user)
+				response.Audience = server.ID
+				response.Jwt, err = grant.Encode(signer)
+				require_NoError(t, err)
+				token, err := encodeReauthResponse(response, authKey, id)
+				require_NoError(t, err)
+				encrypted, err := xkey.Seal([]byte(token), serverKey)
+				require_NoError(t, err)
+				require_NoError(t, m.Respond(encrypted))
+			}
+
+			deadline := time.Now().Add(time.Hour).Unix()
+			c.write(fmt.Sprintf("CONNECT {\"protocol\":1,\"verbose\":false,\"jwt\":%q}\r\n", createBasicAccountBearer(t, authKey)))
+			respond(f.accountKey, deadline)
+			c.requireNoErrors(c.command(""))
+			require_Equal(t, c.connectionInfo().Account, f.accountID)
+			api.subject = fmt.Sprintf("$SYS.REQ.SERVER.%s.REAUTH", serverID)
+
+			if test.name == "expiration" {
+				earlier := deadline - 1800
+				for _, exp := range []int64{earlier, deadline} {
+					reply := api.request(id)
+					respond(scopedKey, exp)
+					api.checkReply(reply, 0)
+					target := c.serverClient()
+					target.mu.Lock()
+					actual := target.expires.Unix()
+					target.mu.Unlock()
+					require_Equal(t, actual, earlier)
+					require_Equal(t, c.connectionInfo().Account, f.accountID)
+				}
+				return
+			}
+			signer := scopedKey
+			if test.name == "account change" {
+				signer = authKey
+			}
+			reply := api.request(id)
+			respond(signer, 0)
+			api.checkReply(reply, http.StatusBadGateway)
+			checkFor(t, time.Second, 10*time.Millisecond, func() error {
+				if f.server.getClient(c.info.CID) != nil {
+					return errors.New("rejected connection remains registered")
+				}
+				return nil
+			})
+		})
+	}
+}
+
 func encodeJWTRefreshOptions(t *testing.T, f *jwtRefreshFixture, c *jwtRefreshConnection, claims *jwt.UserClaims, protocol int) string {
 	t.Helper()
 	encoded, signature := jwtRefreshCredentials(t, f, c, claims)

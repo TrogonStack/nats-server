@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -61,6 +62,7 @@ const (
 	lameDuckEventSubj         = "$SYS.SERVER.%s.LAMEDUCK"
 	shutdownEventSubj         = "$SYS.SERVER.%s.SHUTDOWN"
 	clientKickReqSubj         = "$SYS.REQ.SERVER.%s.KICK"
+	clientReauthReqSubj       = "$SYS.REQ.SERVER.%s.REAUTH"
 	clientLDMReqSubj          = "$SYS.REQ.SERVER.%s.LDM"
 	authErrorEventSubj        = "$SYS.SERVER.%s.CLIENT.AUTH.ERR"
 	authErrorAccountEventSubj = "$SYS.ACCOUNT.CLIENT.AUTH.ERR"
@@ -1556,6 +1558,9 @@ func (s *Server) subscribeServerDirectHandlers(serverID string, includePing bool
 	// Client connection kick
 	if err := subscribe(fmt.Sprintf(clientKickReqSubj, serverID), s.noInlineCallback(s.kickClient)); err != nil {
 		return subs, fmt.Errorf("client kick service: %w", err)
+	}
+	if err := subscribe(fmt.Sprintf(clientReauthReqSubj, serverID), s.noInlineCallback(s.reauthClientReq)); err != nil {
+		return subs, fmt.Errorf("client reauthorization service: %w", err)
 	}
 	// Client connection LDM
 	if err := subscribe(fmt.Sprintf(clientLDMReqSubj, serverID), s.noInlineCallback(s.ldmClient)); err != nil {
@@ -3353,6 +3358,16 @@ type KickClientReq struct {
 	CID uint64 `json:"cid"`
 }
 
+type ReauthClientReq struct {
+	CID      uint64 `json:"cid"`
+	ReauthID string `json:"reauth_id"`
+}
+
+type ReauthClientResponse struct {
+	CID     uint64 `json:"cid"`
+	Applied bool   `json:"applied"`
+}
+
 type LDMClientReq struct {
 	CID uint64 `json:"cid"`
 }
@@ -3373,6 +3388,60 @@ func (s *Server) kickClient(_ *subscription, c *client, _ *Account, subject, rep
 		return nil, s.DisconnectClientByID(req.CID)
 	})
 
+}
+
+// Only accept the two binding fields, each exactly once.
+func (req *ReauthClientReq) parse(msg []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(msg))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch key {
+		case "cid":
+			if req.CID != 0 || dec.Decode(&req.CID) != nil || req.CID == 0 {
+				return false
+			}
+		case "reauth_id":
+			if req.ReauthID != _EMPTY_ || dec.Decode(&req.ReauthID) != nil || req.ReauthID == _EMPTY_ {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return false
+	}
+	_, err := dec.Token()
+	return err == io.EOF && req.CID != 0 && req.ReauthID != _EMPTY_
+}
+
+func (s *Server) reauthClientReq(_ *subscription, _ *client, _ *Account, _, reply string, hdr, msg []byte) {
+	if !s.eventsRunning() || reply == _EMPTY_ {
+		return
+	}
+	response := &ServerAPIResponse{Server: &ServerInfo{}}
+	var req ReauthClientReq
+	if !req.parse(msg) {
+		response.Error = &ApiError{Code: http.StatusBadRequest, Description: "Invalid client reauthorization request"}
+		s.sendInternalResponse(reply, response)
+		return
+	}
+	// Keep the system queue available while the callout is pending.
+	s.startGoRoutine(func() {
+		defer s.grWG.Done()
+		response.Error = s.reauthorizeClient(req.CID, req.ReauthID)
+		if response.Error == nil {
+			response.Data = &ReauthClientResponse{CID: req.CID, Applied: true}
+			response.compress = getAcceptEncoding(hdr)
+		}
+		s.sendInternalResponse(reply, response)
+	})
 }
 
 func (s *Server) ldmClient(_ *subscription, c *client, _ *Account, subject, reply string, hdr, msg []byte) {
