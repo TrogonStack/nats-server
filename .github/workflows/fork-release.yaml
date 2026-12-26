@@ -1,0 +1,51 @@
+name: Fork release candidate
+on:
+  push:
+    tags:
+      - 'fork-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.event.repository.fork && github.event.created
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check authentication changes under the race detector
+        run: |
+          go test -race -count=1 -timeout=10m ./server \
+            -run 'JWTRefresh|AuthCallout|CalloutInputs|RequireReauth'
+      - name: Package Linux binaries and multi-platform image
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          out=$(mktemp -d)
+          scripts/package-fork.sh "$out" "$TAG"
+          "$out/linux/amd64/nats-server" -v
+          cp /etc/ssl/certs/ca-certificates.crt "$out/"
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --file docker/Dockerfile.fork --tag "nats-server:$TAG" \
+            --output "type=oci,dest=$out/nats-server-$TAG.oci.tar" "$out"
+          cd "$out"
+          sha256sum ./*.oci.tar >> SHA256SUMS
+          sha256sum --check SHA256SUMS
+          echo "OUTPUT_DIR=$out" >> "$GITHUB_ENV"
+      - name: Stage verified packages for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft --title "$TAG" \
+            --notes "" "$OUTPUT_DIR"/*.tar.gz "$OUTPUT_DIR"/*.oci.tar "$OUTPUT_DIR/SHA256SUMS"

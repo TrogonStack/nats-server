@@ -1,0 +1,7 @@
+FROM scratch
+ARG TARGETARCH
+COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY linux/${TARGETARCH}/nats-server /nats-server
+USER 65532:65532
+EXPOSE 4222
+ENTRYPOINT ["/nats-server"]
