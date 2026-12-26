@@ -461,6 +461,7 @@ type Options struct {
 	ProxyProtocol              bool          `json:"-"`
 	Authorization              string        `json:"-"`
 	AuthCallout                *AuthCallout  `json:"-"`
+	RequireReauth              bool          `json:"-"` // Require a login binding for every delegated auth callout.
 	PingInterval               time.Duration `json:"ping_interval"`
 	MaxPingsOut                int           `json:"ping_max"`
 	HTTPHost                   string        `json:"http_host"`
@@ -1257,6 +1258,8 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 		}
 	case "default_sentinel":
 		o.DefaultSentinel = v.(string)
+	case "require_reauth":
+		o.RequireReauth = v.(bool)
 	case "authorization":
 		auth, err := parseAuthorization(tk, errors, warnings)
 		if err != nil {

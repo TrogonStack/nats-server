@@ -8050,6 +8050,57 @@ func TestConfigReloadNoRaceWithServiceImports(t *testing.T) {
 	}
 }
 
+func TestConfigReloadAuthCalloutRequireReauth(t *testing.T) {
+	bound := newReauthTest(t, "TCP")
+	id := bound.login(true)
+	unbound := *bound
+	unbound.target = bound.target.fixture.dial()
+	unbound.login(false)
+
+	// Start a login under the old policy and deliver its decision after reload.
+	pending := *bound
+	pending.target = bound.target.fixture.dial()
+	pending.target.write("CONNECT {\"user\":\"carol\",\"verbose\":false}\r\nPING\r\n")
+	m, req := pending.nextCallout("")
+
+	s := bound.target.fixture.server
+	opts := s.getOpts().Clone()
+	opts.RequireReauth = true
+	require_NoError(t, s.ReloadOptions(opts))
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	pending.grant(m, req, "", user)
+	for _, c := range []*jwtRefreshConnection{unbound.target, pending.target} {
+		require_NoError(t, c.conn.SetReadDeadline(time.Now().Add(time.Second)))
+		frames, err := io.ReadAll(c.reader)
+		require_NoError(t, err)
+		require_False(t, bytes.Contains(frames, []byte("PONG")))
+	}
+
+	checkBinding := func() {
+		t.Helper()
+		reply := bound.request(id)
+		m, req := bound.nextCallout(id)
+		user := jwt.NewUserClaims(req.UserNkey)
+		user.Audience = "AUTH"
+		bound.grant(m, req, id, user)
+		bound.checkReply(reply, 0)
+		bound.target.requireNoErrors(bound.target.command(""))
+	}
+	checkBinding()
+
+	opts = s.getOpts().Clone()
+	opts.RequireReauth = false
+	require_NoError(t, s.ReloadOptions(opts))
+	unbound.target = bound.target.fixture.dial()
+	legacyID := unbound.login(false)
+	unbound.checkReply(unbound.request(legacyID), http.StatusNotFound)
+	unbound.target.requireNoErrors(unbound.target.command(""))
+	checkBinding()
+	require_Equal(t, bound.auth.Stats().Reconnects, uint64(0))
+	require_Equal(t, bound.sys.Stats().Reconnects, uint64(0))
+}
+
 func TestCalloutInputsChanged(t *testing.T) {
 	newOptions := func() *Options {
 		return &Options{
