@@ -5692,6 +5692,40 @@ func TestClientJWTRefreshRejectionPreservesAuthorization(t *testing.T) {
 	}
 }
 
+func TestClientJWTRefreshExpiresAtClaimDeadline(t *testing.T) {
+	for _, kind := range []string{"User", "Account"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := New(DefaultOptions())
+				conn, peer := net.Pipe()
+				defer conn.Close()
+				defer peer.Close()
+				c := &client{kind: CLIENT, srv: s, nc: conn}
+				c.initClient()
+				c.flags.set(connectReceived)
+				require_NoError(t, c.registerWithAccount(s.globalAccount()))
+
+				deadline := time.Now().Truncate(time.Second).Add(time.Second)
+				time.Sleep(time.Until(deadline.Add(-250 * time.Millisecond)))
+				claims := jwt.NewUserClaims("replacement")
+				if kind == "Account" {
+					c.acc.checkExpiration(&jwt.ClaimsData{Expires: deadline.Unix()})
+				} else {
+					claims.Expires = deadline.Unix()
+				}
+				user := buildInternalNkeyUser(claims, nil, c.acc)
+				require_NoError(t, c.applyJWTRefresh(user, &ClientOpts{}, claims, 0))
+
+				require_NoError(t, peer.SetReadDeadline(deadline.Add(time.Second)))
+				msg, err := io.ReadAll(peer)
+				require_NoError(t, err)
+				require_Contains(t, string(msg), kind+" Authentication Expired")
+				require_Equal(t, time.Since(deadline), time.Duration(0))
+			})
+		})
+	}
+}
+
 func TestClientJWTRefreshRejectsStalledSubscriptionDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := New(DefaultOptions())

@@ -1520,16 +1520,11 @@ func (c *client) setExpirationLocked(claims *jwt.ClaimsData, validFor time.Durat
 		}
 		return
 	}
-	expiresAt := time.Duration(0)
-	tn := time.Now().Unix()
-	if claims.Expires > tn {
-		expiresAt = time.Duration(claims.Expires-tn) * time.Second
+	remaining := time.Until(time.Unix(claims.Expires, 0))
+	if validFor != 0 {
+		remaining = min(remaining, validFor)
 	}
-	if validFor != 0 && validFor < expiresAt {
-		c.setExpirationTimerUnlocked(validFor)
-	} else {
-		c.setExpirationTimerUnlocked(expiresAt)
-	}
+	c.setExpirationTimerUnlocked(remaining)
 }
 
 // This will load up the deny structure used for filtering delivered

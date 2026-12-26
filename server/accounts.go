@@ -3607,14 +3607,13 @@ func (a *Account) checkExpiration(claims *jwt.ClaimsData) {
 		a.expired.Store(false)
 		return
 	}
-	tn := time.Now().Unix()
-	if claims.Expires <= tn {
+	remaining := time.Until(time.Unix(claims.Expires, 0))
+	if remaining <= 0 {
 		a.expired.Store(true)
 		return
 	}
-	expiresAt := time.Duration(claims.Expires - tn)
-	a.setExpirationTimer(expiresAt * time.Second)
 	a.expired.Store(false)
+	a.setExpirationTimer(remaining)
 }
 
 // hasIssuer returns true if the issuer matches the account
@@ -4440,7 +4439,7 @@ importLoop:
 			nkeyUserID = c.user.Nkey
 			isBearer = c.user.bearerToken
 		}
-		isAuthCallout := c.flags.isSet(authCallout)
+		legacyCallout := c.flags.isSet(authCallout) && c.reauth == nil
 		theJWT := c.opts.JWT
 		if mpayChanged {
 			c.sendAsyncInfo(info)
@@ -4449,7 +4448,7 @@ importLoop:
 		if defaultPermsChanged && c.updateDefaultPermissions(defaultPerms) && defaultPerms != nil {
 			c.processSubsOnConfigReload(nil)
 		}
-		if ac.Limits.DisallowBearer && isBearer && !isAuthCallout {
+		if ac.Limits.DisallowBearer && isBearer && !legacyCallout {
 			c.Debugf("Bearer User JWT not allowed")
 			c.authViolation()
 			continue

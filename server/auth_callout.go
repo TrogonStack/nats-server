@@ -116,11 +116,10 @@ func reauthID(token string) (string, error) {
 // Each REAUTH has its own result. A late callback must never write to
 // another request for the same login.
 type reauthCallout struct {
-	binding                     *calloutBinding
-	code                        int
-	grant                       *NkeyUser
-	claims                      *jwt.UserClaims
-	calloutClaims, targetClaims uint64
+	binding *calloutBinding
+	code    int
+	grant   *NkeyUser
+	claims  *jwt.UserClaims
 }
 
 func (s *Server) reauthorizeClient(cid uint64, id string) *ApiError {
@@ -178,10 +177,29 @@ func (c *client) authDeadlinePassed() bool {
 	return !c.expires.IsZero() && !time.Now().Before(c.expires)
 }
 
-func (a *Account) calloutClaimsCurrent(claimGen, signerGen uint64) bool {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+// Account read lock held.
+func (a *Account) calloutClaimsCurrentLocked(claimGen, signerGen uint64) bool {
 	return a.claimGen == claimGen && a.signerGen == signerGen && !a.IsExpired() && !a.removed.Load()
+}
+
+// Account updates can change placement and permissions without rotating signers.
+type calloutPolicy struct {
+	authClaims, authSigners     uint64
+	targetClaims, targetSigners uint64
+}
+
+func (p *calloutPolicy) allows(auth, target *Account, grant *jwt.UserClaims) bool {
+	auth.mu.RLock()
+	current := auth.extAuth != nil && auth.calloutClaimsCurrentLocked(p.authClaims, p.authSigners)
+	auth.mu.RUnlock()
+	if !current {
+		return false
+	}
+	target.mu.RLock()
+	defer target.mu.RUnlock()
+	return target.calloutClaimsCurrentLocked(p.targetClaims, p.targetSigners) &&
+		!(grant.BearerToken && target.disallowBearer) &&
+		!isRevoked(target.usersRevoked, grant.Subject, grant.IssuedAt)
 }
 
 // Process a callout on this client's behalf.
@@ -307,7 +325,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 	var binding *calloutBinding
 	var denied bool
 	var replied atomic.Bool
-	var raccGen, targetGen uint64
+	var policy calloutPolicy
 
 	decodeResponse := func(rc *client, rmsg []byte, acc *Account) (*jwt.UserClaims, string, error) {
 		account := acc.Name
@@ -389,7 +407,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 			if scope, ok, gen := acc.hasIssuerWithGen(cr.Issuer); !ok || scope != nil {
 				return nil, _EMPTY_, errors.New("auth callout signing key is unknown")
 			} else {
-				raccGen = gen
+				policy.authSigners = gen
 			}
 		} else if opts.AuthCallout == nil || cr.Issuer != canonicalKeyID(opts.AuthCallout.Issuer) {
 			// The signer must be the configured issuer.
@@ -433,9 +451,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 				return nil, _EMPTY_, fmt.Errorf("no valid account %q for auth callout response on account %q: %v", uIssuerAcc, account, lerr)
 			}
 			targetAcc.mu.RLock()
-			if reauth != nil {
-				reauth.targetClaims = targetAcc.claimGen
-			}
+			policy.targetClaims = targetAcc.claimGen
 			tIssuer := targetAcc.Issuer
 			tClaimAlg := targetAcc.claimAlg
 			tClaimJWT := targetAcc.claimJWT
@@ -556,7 +572,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 			if !ok {
 				return nil, fmt.Errorf("user JWT issuer %q is not known", arc.Issuer)
 			}
-			targetGen = gen
+			policy.targetSigners = gen
 			if scope != nil {
 				// this possibly has to be different because it could just be a plain issued by a non-scoped signing key
 				if err := scope.ValidateScopedSigner(arc); err != nil {
@@ -583,16 +599,16 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		if !replied.CompareAndSwap(false, true) {
 			return
 		}
-		if reauth != nil {
+		if isOperatorMode {
 			racc.mu.RLock()
-			reauth.calloutClaims = racc.claimGen
+			policy.authClaims = racc.claimGen
 			racc.mu.RUnlock()
-			if trustedProxy {
-				c.mu.Lock()
-				sig := c.opts.ProxySig
-				c.mu.Unlock()
-				_, trustedProxy = s.checkProxySignature(c, opts, sig, false)
-			}
+		}
+		if reauth != nil && trustedProxy {
+			c.mu.Lock()
+			sig := c.opts.ProxySig
+			c.mu.Unlock()
+			_, trustedProxy = s.checkProxySignature(c, opts, sig, false)
 		}
 		arc, userAlg, err := decodeResponse(rc, rmsg, racc)
 		if err != nil {
@@ -656,16 +672,19 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 			return
 		}
 
-		// the JWT is cleared, because if in operator mode it may hold the JWT
-		// for the bearer token that connected to the callout if in operator mode
-		// the permissions are already set on the client, this prevents a decode
-		// on c.RegisterNKeyUser which would have wrong values
+		if isOperatorMode && binding != nil && !policy.allows(racc, targetAcc, arc) {
+			reject("Auth callout grant rejected by account policy")
+			return
+		}
+
 		c.mu.Lock()
 		if binding == nil && (opts.RequireReauth || s.getOpts().RequireReauth) {
 			c.mu.Unlock()
 			reject("Missing required auth callout reauth_id")
 			return
 		}
+		// The sentinel authenticated the callout request. Its JWT does not
+		// describe the user being registered in the target account.
 		c.opts.JWT = _EMPTY_
 		c.mu.Unlock()
 
@@ -678,9 +697,15 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 			return
 		}
 		if isOperatorMode {
-			if !racc.signersUnchangedSince(raccGen) || !targetAcc.signersUnchangedSince(targetGen) {
-				c.authViolation()
-				respCh <- "Auth callout signing keys changed during the callout"
+			// Registration can overlap a claim update. Recheck the grant
+			// once the target account can see the client.
+			if binding != nil && !policy.allows(racc, targetAcc, arc) {
+				reject("Auth callout account policy changed during login")
+				return
+			}
+			if binding == nil && (!racc.signersUnchangedSince(policy.authSigners) ||
+				!targetAcc.signersUnchangedSince(policy.targetSigners)) {
+				reject("Auth callout signing keys changed during the callout")
 				return
 			}
 		}
@@ -699,10 +724,18 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		// Carry the user's tags and name onto the client, as with regular JWT auth.
 		c.tags = arc.Tags
 		c.nameTag = arc.Name
+		if isOperatorMode && binding != nil {
+			// A bound grant can shorten the sentinel's deadline, never replace
+			// it with a later expiry or leave its timer untracked.
+			if c.authDeadlinePassed() || c.shortenAuthDeadline(arc) != nil {
+				c.mu.Unlock()
+				reject("Auth callout grant expired during login")
+				return
+			}
+		} else {
+			c.setExpirationLocked(arc.Claims(), expiration)
+		}
 		c.mu.Unlock()
-
-		// Check if we need to set an auth timer if the user jwt expires.
-		c.setExpiration(arc.Claims(), expiration)
 
 		respCh <- _EMPTY_
 	}
@@ -834,7 +867,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 				reauth.code = http.StatusForbidden
 				return false, errStr
 			}
-			if reauth.grant == nil || reauth.apply(c, opts, acc, raccGen, targetGen) != nil {
+			if reauth.grant == nil || reauth.apply(c, opts, acc, &policy) != nil {
 				reauth.code = http.StatusBadGateway
 				return false, errStr
 			}
@@ -870,7 +903,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 	return authorized, errStr
 }
 
-func (r *reauthCallout) apply(c *client, opts *Options, acc *Account, raccGen, targetGen uint64) error {
+func (r *reauthCallout) apply(c *client, opts *Options, acc *Account, policy *calloutPolicy) error {
 	targetAcc := r.grant.Account
 	isOperatorMode := c.srv.isOperatorMode()
 	deny := targetAcc.hasExternalAuth() || (!isOperatorMode && targetAcc == acc)
@@ -878,18 +911,14 @@ func (r *reauthCallout) apply(c *client, opts *Options, acc *Account, raccGen, t
 		if c.authDeadlinePassed() || c.srv.getOpts() != opts {
 			return ErrAuthentication
 		}
-		// A claim update can change default permissions or placement
-		// without changing either account's signing keys.
-		if isOperatorMode && (!acc.hasExternalAuth() ||
-			targetAcc.checkUserRevoked(r.claims.Subject, r.claims.IssuedAt) || (r.claims.BearerToken && targetAcc.failBearer()) ||
-			!acc.calloutClaimsCurrent(r.calloutClaims, raccGen) || !targetAcc.calloutClaimsCurrent(r.targetClaims, targetGen)) {
+		if isOperatorMode && !policy.allows(acc, targetAcc, r.claims) {
 			return ErrAuthentication
 		}
 		return c.shortenAuthDeadline(r.claims)
 	})
 }
 
-// Reauthorization can shorten the login deadline but cannot renew it.
+// A callout grant can shorten the current deadline but cannot renew it.
 // Lock should be held.
 func (c *client) shortenAuthDeadline(claims *jwt.UserClaims) error {
 	var deadline time.Time

@@ -12840,8 +12840,14 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 		restrict func(*jwt.UserScope)
 	}{
 		{"missing login binding", nil},
+		{"revoked login grant", nil},
+		{"bearer login grant", nil},
+		{"bearer reauth grant", nil},
+		{"disallow bearer after login", nil},
+		{"disallow bearer after legacy login", nil},
 		{"require on reload", nil},
 		{"expiration", nil},
+		{"sentinel expiration", nil},
 		{"account change", nil},
 		{"removed signer", nil},
 		{"revoked grant", nil},
@@ -12858,10 +12864,13 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 			if test.restrict != nil {
 				test.restrict(scope)
 			}
+			legacy := test.name == "disallow bearer after legacy login"
+			disallowAfterLogin := legacy || test.name == "disallow bearer after login"
 			f := newJWTRefreshFixtureWithOptions(t, func(a *jwt.AccountClaims) {
 				a.SigningKeys.AddScopedSigner(scope)
+				a.Limits.DisallowBearer = test.name == "bearer login grant" || test.name == "bearer reauth grant"
 			}, func(opts *Options) {
-				opts.RequireReauth = test.name != "require on reload"
+				opts.RequireReauth = !legacy && test.name != "require on reload"
 				opts.AuthTimeout = 6 // Keep the last callout pending past the shortened grant.
 			})
 			authKey, authID := createKey(t)
@@ -12907,6 +12916,7 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 				}
 				grant := jwt.NewUserClaims(user)
 				grant.Expires = expires
+				grant.BearerToken = disallowAfterLogin || test.name == "bearer login grant" || (binding != "" && test.name == "bearer reauth grant")
 				if signer == scopedKey {
 					grant.IssuerAccount = f.accountID
 					grant.SetScoped(true)
@@ -12915,20 +12925,21 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 				response.Audience = server.ID
 				response.Jwt, err = grant.Encode(signer)
 				require_NoError(t, err)
-				if binding != "" && (test.name == "removed signer" || test.name == "revoked grant") {
+				revoke := test.name == "revoked login grant" || (binding != "" && test.name == "revoked grant")
+				if revoke || (binding != "" && test.name == "removed signer") {
 					acc, err := f.server.LookupAccount(f.accountID)
 					require_NoError(t, err)
 					updated := jwt.NewAccountClaims(f.accountID)
-					if test.name == "revoked grant" {
+					if revoke {
 						updated.SigningKeys.AddScopedSigner(scope)
 						updated.Revoke(user)
 					}
 					require_NoError(t, f.server.updateAccountWithClaimJWT(acc, encodeClaim(t, updated, f.accountID)))
 					_, known := acc.hasIssuer(scope.Key)
-					require_Equal(t, known, test.name == "revoked grant")
+					require_Equal(t, known, revoke)
 				}
 				var token string
-				if test.name == "missing login binding" {
+				if legacy || test.name == "missing login binding" {
 					token, err = response.Encode(authKey)
 				} else {
 					token, err = encodeReauthResponse(response, authKey, id)
@@ -12940,17 +12951,56 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 			}
 
 			deadline := time.Now().Add(time.Hour).Unix()
-			c.write(fmt.Sprintf("CONNECT {\"protocol\":1,\"verbose\":false,\"jwt\":%q}\r\n", createBasicAccountBearer(t, authKey)))
-			if test.name == "missing login binding" {
+			loginExpiry := deadline
+			sentinel := createBasicAccountBearer(t, authKey)
+			var sentinelExpiry time.Time
+			if test.name == "sentinel expiration" {
+				loginExpiry = 0
+				sentinelExpiry = time.Now().Add(2 * time.Second).Truncate(time.Second)
+				claims, err := jwt.DecodeUserClaims(sentinel)
+				require_NoError(t, err)
+				claims.Expires = sentinelExpiry.Unix()
+				sentinel, err = claims.Encode(authKey)
+				require_NoError(t, err)
+			}
+			c.write(fmt.Sprintf("CONNECT {\"protocol\":1,\"verbose\":false,\"jwt\":%q}\r\n", sentinel))
+			switch test.name {
+			case "missing login binding", "revoked login grant", "bearer login grant":
 				c.write("PING\r\n")
 				respond(f.accountKey, deadline)
 				require_Contains(t, c.readFrame().error, "Authorization Violation")
 				return
 			}
-			respond(f.accountKey, deadline)
+			respond(f.accountKey, loginExpiry)
 			c.requireNoErrors(c.command(""))
 			require_Equal(t, c.connectionInfo().Account, f.accountID)
 			api.subject = fmt.Sprintf("$SYS.REQ.SERVER.%s.REAUTH", serverID)
+
+			if test.name == "sentinel expiration" {
+				reply := api.request(id)
+				respond(scopedKey, deadline)
+				api.checkReply(reply, 0)
+				require_JWTRefreshExpirationClose(t, c, sentinelExpiry, "User Authentication Expired")
+				return
+			}
+
+			if disallowAfterLogin {
+				require_JWTRefreshInfo(t, c, c.command(""))
+				acc, err := f.server.LookupAccount(f.accountID)
+				require_NoError(t, err)
+				updated := jwt.NewAccountClaims(f.accountID)
+				updated.SigningKeys.AddScopedSigner(scope)
+				updated.Limits.DisallowBearer = true
+				require_NoError(t, f.server.updateAccountWithClaimJWT(acc, encodeClaim(t, updated, f.accountID)))
+				if legacy {
+					c.requireNoErrors(c.command(""))
+				} else {
+					require_Contains(t, c.readFrame().error, "Authorization Violation")
+					_, err := io.Copy(io.Discard, c.reader)
+					require_NoError(t, err)
+				}
+				return
+			}
 
 			if test.name == "require on reload" {
 				opts := f.server.getOpts().Clone()
@@ -12992,8 +13042,11 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 				return
 			}
 			signer := scopedKey
-			if test.name == "account change" {
+			switch test.name {
+			case "account change":
 				signer = authKey
+			case "bearer reauth grant":
+				signer = f.accountKey
 			}
 			reply := api.request(id)
 			respond(signer, 0)
@@ -13497,6 +13550,42 @@ func TestJWTRefreshRejectsAccountChange(t *testing.T) {
 	destination, err := f.server.LookupAccount(other.accountID)
 	require_NoError(t, err)
 	require_Equal(t, destination.NumConnections(), 0)
+}
+
+func TestJWTRefreshChangesUserWithinAccount(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	c := f.connect(f.claims(func(uc *jwt.UserClaims) { uc.Pub.Allow.Add("events.old") }))
+	c.requireNoErrors(c.command("SUB events.* retained\r\n"))
+	before := c.connectionInfo()
+	require_Equal(t, before.AuthorizedUser, f.userID)
+	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("events.old", "before")), "retained", "before")
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("events.new", "denied")), "Publish", "events.new")
+
+	next := *f
+	var err error
+	next.userKey, err = nkeys.CreateUser()
+	require_NoError(t, err)
+	next.userID, err = next.userKey.PublicKey()
+	require_NoError(t, err)
+	require_NotEqual(t, next.userID, f.userID)
+	claims := next.claims(func(uc *jwt.UserClaims) { uc.Pub.Allow.Add("events.new") })
+	frames := c.command(encodeJWTRefreshOptions(t, &next, c, claims, ClientProtoInfo))
+	c.requireNoErrors(frames)
+	require_JWTRefreshInfo(t, c, frames)
+
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("events.old", "denied")), "Publish", "events.old")
+	require_JWTRefreshMessage(t, c.command(jwtRefreshPublish("events.new", "after")), "retained", "after")
+	conns, err := f.server.Connz(&ConnzOptions{CID: before.Cid, Username: true, SubscriptionsDetail: true})
+	require_NoError(t, err)
+	require_Equal(t, len(conns.Conns), 1)
+	after := conns.Conns[0]
+	require_Equal(t, after.AuthorizedUser, next.userID)
+	require_Equal(t, after.Account, before.Account)
+	require_Equal(t, after.Cid, before.Cid)
+	require_Equal(t, after.Start, before.Start)
+	require_Equal(t, len(after.SubsDetail), 1)
+	require_Equal(t, after.SubsDetail[0].Sid, "retained")
+	require_Equal(t, after.SubsDetail[0].Msgs, int64(2))
 }
 
 func TestJWTRefreshLegacyIdentityAndAccountSwitch(t *testing.T) {
@@ -14183,6 +14272,31 @@ func TestJWTRefreshAppliesLimits(t *testing.T) {
 			require_JWTRefreshClosed(t, c, fmt.Sprintf("PUB limit.0 %d\r\n%sx\r\n", effective+1, payload), "Maximum Payload Violation")
 		})
 	}
+}
+
+func TestJWTRefreshReportsEachRevokedSubscriptionSID(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	c := f.connect(f.claims(nil))
+	c.requireNoErrors(c.command("SUB revoked a\r\nSUB revoked b\r\nSUB allowed kept\r\n"))
+	frames := c.command(jwtRefreshPublish("revoked", "before"))
+	require_JWTRefreshMessage(t, frames, "a", "before")
+	require_JWTRefreshMessage(t, frames, "b", "before")
+
+	claims := f.claims(func(uc *jwt.UserClaims) { uc.Sub.Deny.Add("revoked") })
+	frames = c.command(encodeJWTRefreshOptions(t, f, c, claims, ClientProtoInfo))
+	require_Len(t, len(frames), 3)
+	violations := make(map[string]int)
+	for _, frame := range frames[:2] {
+		require_Equal(t, frame.op, "-ERR")
+		violations[frame.error]++
+	}
+	require_Equal(t, violations[`'Permissions Violation for Subscription to "revoked" (sid "a")'`], 1)
+	require_Equal(t, violations[`'Permissions Violation for Subscription to "revoked" (sid "b")'`], 1)
+	require_JWTRefreshInfo(t, c, frames[2:])
+
+	frames = c.command(jwtRefreshPublish("revoked", "hidden") + jwtRefreshPublish("allowed", "after"))
+	require_Len(t, len(frames), 1)
+	require_JWTRefreshMessage(t, frames, "kept", "after")
 }
 
 func TestJWTRefreshSubscriptionLimitAfterPruning(t *testing.T) {

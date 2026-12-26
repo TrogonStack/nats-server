@@ -7159,6 +7159,35 @@ func TestAuthCalloutReauthPendingQueueSub(t *testing.T) {
 	require_Contains(t, f.target.readFrame().error, `sid "pending"`)
 }
 
+func TestAuthCalloutReauthDuplicateQueueSubscriptions(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	id := f.login(true)
+	c := f.target
+	c.requireNoErrors(c.command("SUB alerts workers job.a\r\nSUB alerts workers job.b\r\nSUB alerts audit kept\r\n"))
+	require_Equal(t, c.connectionInfo().NumSubs, uint32(3))
+
+	reply := f.request(id)
+	m, req := f.nextCallout(id)
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	user.Sub.Deny.Add("alerts workers")
+	f.grant(m, req, id, user)
+	f.checkReply(reply, 0)
+
+	frames := c.command("")
+	require_Len(t, len(frames), 2)
+	removed := []string{frames[0].error, frames[1].error}
+	slices.Sort(removed)
+	for i, sid := range []string{"job.a", "job.b"} {
+		want := fmt.Sprintf(`'Permissions Violation for Subscription to "alerts" using queue "workers" (sid %q)'`, sid)
+		require_Equal(t, removed[i], want)
+	}
+	require_Equal(t, c.connectionInfo().NumSubs, uint32(1))
+	frames = c.command(jwtRefreshPublish("alerts", "visible"))
+	require_Len(t, len(frames), 1)
+	require_JWTRefreshMessage(t, frames, "kept", "visible")
+}
+
 func TestAuthCalloutReauthRepeatedGrants(t *testing.T) {
 	f := newReauthTest(t, "TCP")
 	id := f.login(true)
