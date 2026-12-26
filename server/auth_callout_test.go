@@ -449,10 +449,10 @@ func TestAuthCalloutBasics(t *testing.T) {
 		Permissions: &Permissions{
 			Publish: &SubjectPermission{
 				Allow: []string{"$SYS.>"},
-				Deny:  []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
+				Deny:  []string{AuthCalloutSubject, AuthReauthSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
 			},
 			Subscribe: &SubjectPermission{
-				Deny: []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
+				Deny: []string{AuthCalloutSubject, AuthReauthSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
 			},
 		},
 	}
@@ -488,10 +488,10 @@ func TestAuthCalloutBasics(t *testing.T) {
 		Permissions: &Permissions{
 			Publish: &SubjectPermission{
 				Allow: []string{"$SYS.>"},
-				Deny:  []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
+				Deny:  []string{AuthCalloutSubject, AuthReauthSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
 			},
 			Subscribe: &SubjectPermission{
-				Deny: []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
+				Deny: []string{AuthCalloutSubject, AuthReauthSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
 			},
 		},
 	}
@@ -1237,10 +1237,10 @@ func TestAuthCalloutVerifiedUserCalloutsWithSig(t *testing.T) {
 		AccountName: globalAccountName,
 		Permissions: &Permissions{
 			Publish: &SubjectPermission{
-				Deny: []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
+				Deny: []string{AuthCalloutSubject, AuthReauthSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
 			},
 			Subscribe: &SubjectPermission{
-				Deny: []string{AuthCalloutSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
+				Deny: []string{AuthCalloutSubject, AuthReauthSubject, authCalloutReplySubjects}, // Will be auto-added since in auth account.
 			},
 		},
 	}
@@ -1612,11 +1612,12 @@ func TestAuthCalloutOperatorModeBasics(t *testing.T) {
 		UserName:    "auth-service",
 		Permissions: &Permissions{
 			Publish: &SubjectPermission{
-				Deny: []string{AuthCalloutSubject}, // Will be auto-added since in auth account.
+				Deny: []string{AuthCalloutSubject, AuthReauthSubject}, // Will be auto-added since in auth account.
 			},
 			Subscribe: &SubjectPermission{},
 		},
 	}
+	slices.Sort(userInfo.Permissions.Publish.Deny)
 	if !reflect.DeepEqual(expected, userInfo) {
 		t.Fatalf("User info did not match expected, expected auto-deny permissions on callout subject")
 	}
@@ -1818,11 +1819,12 @@ func testAuthCalloutScopedUser(t *testing.T, allowAnyAccount bool) {
 		UserName:    "auth-service",
 		Permissions: &Permissions{
 			Publish: &SubjectPermission{
-				Deny: []string{AuthCalloutSubject}, // Will be auto-added since in auth account.
+				Deny: []string{AuthCalloutSubject, AuthReauthSubject}, // Will be auto-added since in auth account.
 			},
 			Subscribe: &SubjectPermission{},
 		},
 	}
+	slices.Sort(userInfo.Permissions.Publish.Deny)
 	if !reflect.DeepEqual(expected, userInfo) {
 		t.Fatalf("User info did not match expected, expected auto-deny permissions on callout subject")
 	}
@@ -4961,7 +4963,7 @@ func requireAuthCalloutSubjectsDenied(t *testing.T, s *Server, nc *nats.Conn) {
 	require_NoError(t, err)
 	c := s.getClient(cid)
 	require_NotNil(t, c)
-	for _, subject := range []string{AuthCalloutSubject, "$SYS._INBOX.abc.def"} {
+	for _, subject := range []string{AuthCalloutSubject, AuthReauthSubject, "$SYS._INBOX.abc.def"} {
 		c.mu.Lock()
 		canPub, canSub := c.pubAllowed(subject), c.canSubscribe(subject)
 		c.mu.Unlock()
@@ -4983,7 +4985,7 @@ func TestAuthCalloutUserDeniedAuthCalloutSubjects(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if msg.Subject == AuthCalloutSubject || strings.HasPrefix(msg.Subject, "$SYS._INBOX.") {
+			if msg.Subject == AuthCalloutSubject || msg.Subject == AuthReauthSubject || strings.HasPrefix(msg.Subject, "$SYS._INBOX.") {
 				t.Fatalf("Callout user received an auth request or reply on %q", msg.Subject)
 			}
 		}
@@ -5117,6 +5119,8 @@ func TestAuthCalloutEmptyAccountDefaultsToGlobalAccount(t *testing.T) {
 	defer c.mu.Unlock()
 	require_False(t, c.pubAllowed(AuthCalloutSubject))
 	require_False(t, c.canSubscribe(AuthCalloutSubject))
+	require_False(t, c.pubAllowed(AuthReauthSubject))
+	require_False(t, c.canSubscribe(AuthReauthSubject))
 }
 
 // Starts an operator mode auth callout test, whose auth callout places users in the auth account.
@@ -6526,22 +6530,28 @@ func TestAuthCalloutAltServerIDInIDZ(t *testing.T) {
 }
 
 type reauthTest struct {
-	t        *testing.T
-	signer   nkeys.KeyPair
-	auth     *nats.Conn
-	sys      *nats.Conn
-	callouts *nats.Subscription
-	target   *jwtRefreshConnection
-	subject  string
+	t               *testing.T
+	signer          nkeys.KeyPair
+	auth            *nats.Conn
+	sys             *nats.Conn
+	logins, reauths *nats.Subscription
+	target          *jwtRefreshConnection
+	subject         string
 }
 
 func newReauthTest(t *testing.T, transport string) *reauthTest {
+	t.Helper()
+	return newReauthTestWithConfig(t, transport, "")
+}
+
+func newReauthTestWithConfig(t *testing.T, transport, extra string) *reauthTest {
 	t.Helper()
 	signer, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
 	require_NoError(t, err)
 	issuer, err := signer.PublicKey()
 	require_NoError(t, err)
 	conf := createConfFile(t, fmt.Appendf(nil, `
+		%s
 		listen: "127.0.0.1:-1"
 		websocket { listen: "127.0.0.1:-1", no_tls: true, pass_cookie: refresh_jwt }
 		system_account: SYS
@@ -6558,23 +6568,28 @@ func newReauthTest(t *testing.T, transport string) *reauthTest {
 				auth_users: [auth, admin]
 			}
 		}
-	`, issuer))
+	`, extra, issuer))
 	s, _ := RunServerWithConfig(conf)
 	t.Cleanup(s.Shutdown)
 	auth := natsConnect(t, s.ClientURL(), nats.UserInfo("auth", ""))
 	t.Cleanup(auth.Close)
 	sys := natsConnect(t, s.ClientURL(), nats.UserInfo("admin", ""))
 	t.Cleanup(sys.Close)
-	callouts := natsSubSync(t, auth, AuthCalloutSubject)
+	logins := natsSubSync(t, auth, AuthCalloutSubject)
+	reauths := natsSubSync(t, auth, AuthReauthSubject)
 	natsFlush(t, auth)
 	target := jwtRefreshTransportConnect(t, &jwtRefreshFixture{t: t, server: s}, transport, nats.NewInbox())
-	return &reauthTest{t: t, signer: signer, auth: auth, sys: sys, callouts: callouts, target: target}
+	return &reauthTest{t: t, signer: signer, auth: auth, sys: sys, logins: logins, reauths: reauths, target: target}
 }
 
 func (f *reauthTest) nextCallout(id string) (*nats.Msg, *jwt.AuthorizationRequestClaims) {
 	t := f.t
 	t.Helper()
-	m := natsNexMsg(t, f.callouts, 2*time.Second)
+	sub := f.logins
+	if id != "" {
+		sub = f.reauths
+	}
+	m := natsNexMsg(t, sub, 2*time.Second)
 	req, err := jwt.DecodeAuthorizationRequestClaims(string(m.Data))
 	require_NoError(t, err)
 	got, err := reauthID(string(m.Data))
@@ -6681,7 +6696,7 @@ func (f *reauthTest) checkReply(sub *nats.Subscription, code int) {
 }
 
 func TestAuthCalloutReauthSilentClient(t *testing.T) {
-	f := newReauthTest(t, "WebSocket")
+	f := newReauthTestWithConfig(t, "WebSocket", "require_reauth: true")
 	id := f.login(true)
 	c := f.target
 	c.requireNoErrors(c.command("SUB g.42.> removed\r\nSUB g.99.> workers kept\r\n"))
@@ -6717,6 +6732,208 @@ func TestAuthCalloutReauthSilentClient(t *testing.T) {
 	require_JWTRefreshPermissionError(t, c.command("SUB g.42.> denied\r\n"), "Subscription", "g.42.>")
 }
 
+func TestAuthCalloutReauthClusterMembership(t *testing.T) {
+	signer, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+	require_NoError(t, err)
+	issuer, err := signer.PublicKey()
+	require_NoError(t, err)
+	start := func(routes string) *Server {
+		t.Helper()
+		conf := createConfFile(t, fmt.Appendf(nil, `
+			listen: "127.0.0.1:-1"
+			websocket { listen: "127.0.0.1:-1", no_tls: true }
+			cluster { name: reauth, listen: "127.0.0.1:-1", routes: [%s] }
+			system_account: SYS
+			accounts {
+				AUTH { users: [{user: auth}] }
+				SYS { users: [{user: admin}] }
+				APP { users: [{user: publisher}] }
+			}
+			authorization {
+				timeout: 5s
+				auth_callout { issuer: %s, account: AUTH, auth_users: [auth, admin, publisher] }
+			}
+		`, routes, issuer))
+		s, _ := RunServerWithConfig(conf)
+		t.Cleanup(s.Shutdown)
+		return s
+	}
+	control := start("")
+	route := fmt.Sprintf(`"nats://%s"`, control.ClusterAddr())
+	edge, remote := start(route), start(route)
+	checkClusterFormed(t, control, edge, remote)
+	auth := natsConnect(t, control.ClientURL(), nats.UserInfo("auth", ""))
+	defer auth.Close()
+	sys := natsConnect(t, control.ClientURL(), nats.UserInfo("admin", ""))
+	defer sys.Close()
+	pub := natsConnect(t, remote.ClientURL(), nats.UserInfo("publisher", ""))
+	defer pub.Close()
+	requests := natsSubSync(t, auth, "$SYS.REQ.USER.AUTH")
+	reauths := natsSubSync(t, auth, "$SYS.REQ.USER.REAUTH")
+	natsFlush(t, auth)
+
+	// The responder knows a principal only from the initial login. Use the
+	// signed wire fields to recover that principal for each subsequent grant.
+	type login struct {
+		server string
+		cid    uint64
+		id     string
+	}
+	logins := make(map[login]string)
+	groups := map[string][]string{"carol": {"g.42.>", "g.99.>"}, "bob": {"g.42.>", "g.99.>"}}
+	respond := func(m *nats.Msg, server string) login {
+		t.Helper()
+		req, err := jwt.DecodeAuthorizationRequestClaims(string(m.Data))
+		require_NoError(t, err)
+		require_Equal(t, req.Issuer, server)
+		require_Equal(t, req.Server.ID, server)
+		raw, err := jwt.DecodeGeneric(string(m.Data))
+		require_NoError(t, err)
+		key := login{server, req.ClientInformation.ID, req.UserNkey}
+		if id, ok := raw.Data["reauth_id"]; ok {
+			key.id, ok = id.(string)
+			require_True(t, ok)
+			require_NotEqual(t, key.id, req.UserNkey)
+			_, hasCredentials := raw.Data["connect_opts"]
+			require_False(t, hasCredentials)
+		} else {
+			logins[key] = req.ConnectOptions.Username
+		}
+		principal, known := logins[key]
+		require_True(t, known)
+		require_True(t, len(groups[principal]) > 0)
+		user := jwt.NewUserClaims(req.UserNkey)
+		user.Audience = "APP"
+		user.Sub.Allow.Add(groups[principal]...)
+		user.Pub.Allow.Add(groups[principal]...)
+		grant, err := user.Encode(signer)
+		require_NoError(t, err)
+		response := jwt.GenericClaims{
+			ClaimsData: jwt.ClaimsData{Subject: req.UserNkey, Audience: server},
+			Data:       map[string]any{"type": jwt.AuthorizationResponseClaim, "jwt": grant, "reauth_id": key.id},
+		}
+		token, err := response.Encode(signer)
+		require_NoError(t, err)
+		require_NoError(t, m.Respond([]byte(token)))
+		return key
+	}
+	connect := func(s *Server, transport, name string) (*jwtRefreshConnection, login) {
+		t.Helper()
+		checkSubInterest(t, s, "AUTH", "$SYS.REQ.USER.AUTH", 2*time.Second)
+		c := jwtRefreshTransportConnect(t, &jwtRefreshFixture{t: t, server: s}, transport)
+		c.write(fmt.Sprintf("CONNECT {\"user\":%q,\"verbose\":false}\r\n", name))
+		key := respond(natsNexMsg(t, requests, 2*time.Second), s.ID())
+		require_Equal(t, key.cid, c.info.CID)
+		c.requireNoErrors(c.command("SUB g.42.> removed\r\nSUB g.99.> kept\r\n"))
+		return c, key
+	}
+
+	events := natsSubSync(t, sys, "$SYS.ACCOUNT.APP.*")
+	natsFlush(t, sys)
+	checkSubInterest(t, edge, "SYS", "$SYS.ACCOUNT.APP.CONNECT", 2*time.Second)
+	nextConnect := func(cid uint64) {
+		t.Helper()
+		for {
+			m := natsNexMsg(t, events, 2*time.Second)
+			if m.Subject != "$SYS.ACCOUNT.APP.CONNECT" && m.Subject != "$SYS.ACCOUNT.APP.DISCONNECT" {
+				continue
+			}
+			var ev ConnectEventMsg
+			require_NoError(t, json.Unmarshal(m.Data, &ev))
+			if ev.Server.ID == edge.ID() {
+				require_Equal(t, m.Subject, "$SYS.ACCOUNT.APP.CONNECT")
+				require_Equal(t, ev.Client.ID, cid)
+				return
+			}
+		}
+	}
+	carol, key := connect(edge, "WebSocket", "carol")
+	nextConnect(key.cid)
+	before := carol.connectionInfo()
+	checkSubInterest(t, remote, "APP", "g.42.message", 2*time.Second)
+	checkSubInterest(t, remote, "APP", "g.99.message", 2*time.Second)
+	bob, _ := connect(remote, "TCP", "bob")
+
+	// A retained message follows each revoked message on the same route.
+	// Any stale delivery will occupy the next expected frame.
+	const batchSize, inFlight = 16, 256
+	batch := func(first int, revoked bool) {
+		t.Helper()
+		for i := first; i < first+batchSize; i++ {
+			natsPub(t, pub, "g.42.message", fmt.Appendf(nil, "42:%d", i))
+			natsPub(t, pub, "g.99.message", fmt.Appendf(nil, "99:%d", i))
+		}
+		natsFlush(t, pub)
+		for i := first; i < first+batchSize; i++ {
+			for _, c := range []*jwtRefreshConnection{carol, bob} {
+				if c != carol || !revoked {
+					require_JWTRefreshMessage(t, []jwtRefreshFrame{c.readFrame()}, "removed", fmt.Sprintf("42:%d", i))
+				}
+				require_JWTRefreshMessage(t, []jwtRefreshFrame{c.readFrame()}, "kept", fmt.Sprintf("99:%d", i))
+			}
+		}
+	}
+	batch(0, false)
+	groups["carol"] = []string{"g.99.>"}
+	api := reauthTest{t: t, sys: sys, target: carol, subject: fmt.Sprintf("$SYS.REQ.SERVER.%s.REAUTH", key.server)}
+	checkSubInterest(t, control, "SYS", api.subject, 2*time.Second)
+	checkSubInterest(t, edge, "AUTH", "$SYS.REQ.USER.REAUTH", 2*time.Second)
+	reply := api.request(key.id)
+	pending := natsNexMsg(t, reauths, 2*time.Second)
+	batch(batchSize, false)
+
+	// The permission error can fall anywhere in the retained stream.
+	published := make(chan error, 2)
+	go func() {
+		for i := range inFlight {
+			if err := pub.Publish("g.99.message", fmt.Appendf(nil, "99:%d", 2*batchSize+i)); err != nil {
+				published <- err
+				return
+			}
+			if i == 0 {
+				published <- pub.FlushTimeout(2 * time.Second)
+			}
+		}
+		published <- pub.FlushTimeout(2 * time.Second)
+	}()
+	require_NoError(t, require_ChanRead(t, published, 3*time.Second))
+	require_True(t, respond(pending, edge.ID()) == key)
+	api.checkReply(reply, 0)
+	require_NoError(t, require_ChanRead(t, published, 3*time.Second))
+	for _, c := range []*jwtRefreshConnection{carol, bob} {
+		removed := false
+		for i := 0; i < inFlight || (c == carol && !removed); {
+			frame := c.readFrame()
+			if frame.op == "-ERR" {
+				require_True(t, c == carol && !removed)
+				require_Contains(t, frame.error, "Permissions Violation", "g.42.>", `sid "removed"`)
+				removed = true
+				continue
+			}
+			require_JWTRefreshMessage(t, []jwtRefreshFrame{frame}, "kept", fmt.Sprintf("99:%d", 2*batchSize+i))
+			i++
+		}
+	}
+	batch(2*batchSize+inFlight, true)
+	conns, err := edge.Connz(&ConnzOptions{CID: before.Cid, Username: true, SubscriptionsDetail: true})
+	require_NoError(t, err)
+	require_Equal(t, len(conns.Conns), 1)
+	after := conns.Conns[0]
+	require_Equal(t, after.Cid, before.Cid)
+	require_Equal(t, after.Start, before.Start)
+	require_Equal(t, after.Account, before.Account)
+	require_Equal(t, len(after.SubsDetail), 1)
+	require_Equal(t, after.SubsDetail[0].Sid, "kept")
+	require_Equal(t, after.SubsDetail[0].Msgs, int64(3*batchSize+inFlight))
+
+	// Bound the event stream with a new connection from the same server.
+	marker := natsConnect(t, edge.ClientURL(), nats.UserInfo("publisher", ""))
+	defer marker.Close()
+	cid, err := marker.GetClientID()
+	require_NoError(t, err)
+	nextConnect(cid)
+}
+
 func TestAuthCalloutReauthOneConnection(t *testing.T) {
 	phone := newReauthTest(t, "TCP")
 	id := phone.login(true)
@@ -6746,6 +6963,112 @@ func TestAuthCalloutReauthOneConnection(t *testing.T) {
 	}
 }
 
+func TestAuthCalloutReauthRequired(t *testing.T) {
+	for _, login := range []string{"first", "repeated"} {
+		t.Run(login, func(t *testing.T) {
+			f := newReauthTestWithConfig(t, "TCP", "require_reauth: true")
+			if login == "repeated" {
+				f.login(true)
+			}
+			f.target.write("CONNECT {\"user\":\"carol\",\"verbose\":false}\r\nPING\r\n")
+			m, req := f.nextCallout("")
+			user := jwt.NewUserClaims(req.UserNkey)
+			user.Audience = "AUTH"
+			f.grant(m, req, "", user)
+			require_Contains(t, f.target.readFrame().error, "Authorization Violation")
+			_, err := io.Copy(io.Discard, f.target.reader)
+			require_NoError(t, err)
+		})
+	}
+}
+
+func TestAuthCalloutReauthRequiredMQTT(t *testing.T) {
+	f := newReauthTestWithConfig(t, "TCP", fmt.Sprintf(`
+		require_reauth: true
+		jetstream { store_dir: %q }
+		mqtt { host: "127.0.0.1", port: -1 }
+	`, t.TempDir()))
+	opts := f.target.fixture.server.getOpts()
+	mc, rc := authCalloutMQTTConnect(t, opts.MQTT.Host, opts.MQTT.Port, "mqtt-reauth", "carol", "")
+	defer mc.Close()
+	require_Equal(t, rc, mqttConnAckRCNotAuthorized)
+	natsFlush(t, f.auth)
+	pending, _, err := f.logins.Pending()
+	require_NoError(t, err)
+	require_Equal(t, pending, 0)
+}
+
+func TestAuthCalloutReauthRequiredLeafNode(t *testing.T) {
+	f := newReauthTestWithConfig(t, "TCP", `
+		require_reauth: true
+		leafnodes { listen: "127.0.0.1:-1" }
+	`)
+	port := f.target.fixture.server.getOpts().LeafNode.Port
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+	require_NoError(t, err)
+	defer conn.Close()
+	leaf := jwtRefreshConnection{fixture: f.target.fixture, conn: conn, reader: bufio.NewReader(conn)}
+	require_Equal(t, leaf.readFrame().op, "INFO")
+	leaf.write("CONNECT {\"user\":\"carol\",\"verbose\":false}\r\nPING\r\n")
+	require_Contains(t, leaf.readFrame().error, "Authorization Violation")
+	natsFlush(t, f.auth)
+	pending, _, err := f.logins.Pending()
+	require_NoError(t, err)
+	require_Equal(t, pending, 0)
+}
+
+func TestAuthCalloutReauthMixedResponders(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	legacy := natsConnect(t, f.target.fixture.server.ClientURL(), nats.UserInfo("auth", ""))
+	defer legacy.Close()
+	logins := natsSubSync(t, legacy, "$SYS.REQ.USER.AUTH")
+	natsFlush(t, legacy)
+	id := f.login(true)
+	login, err := jwt.DecodeAuthorizationRequestClaims(string(natsNexMsg(t, logins, time.Second).Data))
+	require_NoError(t, err)
+	require_Equal(t, login.UserNkey, id)
+
+	reply := f.request(id)
+	m, req := f.nextCallout(id)
+	require_Equal(t, m.Subject, "$SYS.REQ.USER.REAUTH")
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	f.grant(m, req, id, user)
+	f.checkReply(reply, 0)
+	natsFlush(t, legacy)
+	pending, _, err := logins.Pending()
+	require_NoError(t, err)
+	require_Equal(t, pending, 0)
+}
+
+func TestAuthCalloutReauthServicePublishDenied(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	errs := make(chan error, 2)
+	f.auth.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+		errs <- err
+	})
+	for _, subject := range []string{AuthCalloutSubject, AuthReauthSubject} {
+		natsPub(t, f.auth, subject, nil)
+		natsFlush(t, f.auth)
+		err := require_ChanRead(t, errs, time.Second)
+		require_Contains(t, err.Error(), "Permissions Violation", "Publish", subject)
+	}
+}
+
+func TestAuthCalloutReauthRejectsMismatchedLoginBinding(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	previous := f.login(true)
+	f.target.write("CONNECT {\"user\":\"carol\",\"verbose\":false}\r\n")
+	m, req := f.nextCallout("")
+	require_NotEqual(t, req.UserNkey, previous)
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	f.grant(m, req, previous, user)
+	require_Contains(t, f.target.readFrame().error, "Authorization Violation")
+	f.checkReply(f.request(previous), 404)
+	f.checkReply(f.request(req.UserNkey), 404)
+}
+
 func TestAuthCalloutReauthBinding(t *testing.T) {
 	f := newReauthTest(t, "TCP")
 	unbound := f.login(false)
@@ -6754,6 +7077,9 @@ func TestAuthCalloutReauthBinding(t *testing.T) {
 	f.checkReply(f.request(""), 400)
 	f.checkReply(f.request(unbound), 404)
 	fields := fmt.Sprintf(`"cid":%d,"reauth_id":%q`, f.target.info.CID, id)
+	// Even the responder, which knows both IDs, is outside the system account.
+	_, err := f.auth.Request(f.subject, []byte("{"+fields+"}"), time.Second)
+	require_Error(t, err, nats.ErrNoResponders)
 	for _, body := range []string{
 		`{}`, `{"cid":1}`, `{"reauth_id":"x"}`, `{` + fields + `}{}`,
 		`{` + fields + `,"cid":1}`, `{` + fields + `,"reauth_id":"x"}`,
@@ -6861,8 +7187,44 @@ func TestAuthCalloutReauthRepeatedGrants(t *testing.T) {
 	frames = c.command(jwtRefreshPublish("alerts", "no interest") + jwtRefreshPublish("g.42", "restored"))
 	require_Len(t, len(frames), 1)
 	require_JWTRefreshMessage(t, frames, "wildcard", "restored")
-	require_JWTRefreshPermissionError(t, c.command("SUB $SYS.REQ.USER.AUTH denied\r\n"), "Subscription", AuthCalloutSubject)
-	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish(AuthCalloutSubject, "denied")), "Publish", AuthCalloutSubject)
+	for _, subject := range []string{AuthCalloutSubject, AuthReauthSubject} {
+		require_JWTRefreshPermissionError(t, c.command("SUB "+subject+" denied\r\n"), "Subscription", subject)
+		require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish(subject, "denied")), "Publish", subject)
+	}
+}
+
+func TestAuthCalloutReauthPendingRequest(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	id := f.login(true)
+	c := f.target
+	service := natsSubSync(t, f.auth, "service.*")
+	natsFlush(t, f.auth)
+	c.requireNoErrors(c.command("SUB _INBOX.reply inbox\r\n"))
+
+	reply := f.request(id)
+	m, req := f.nextCallout(id)
+	c.requireNoErrors(c.command("PUB service.old _INBOX.reply 5\r\nhello\r\n"))
+	request := natsNexMsg(t, service, time.Second)
+	require_Equal(t, string(request.Data), "hello")
+
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	user.Pub.Allow.Add("service.new")
+	user.Sub.Allow.Add("_INBOX.reply")
+	user.Limits.Payload = 4
+	f.grant(m, req, id, user)
+	f.checkReply(reply, 0)
+
+	require_NoError(t, request.Respond([]byte("done")))
+	require_JWTRefreshMessage(t, []jwtRefreshFrame{c.readFrame()}, "inbox", "done")
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish("service.old", "next")), "Publish", "service.old")
+	c.requireNoErrors(c.command(jwtRefreshPublish("service.new", "1234")))
+	require_Equal(t, string(natsNexMsg(t, service, time.Second).Data), "1234")
+	c.write(jwtRefreshPublish("service.new", "12345"))
+	require_Contains(t, c.readFrame().error, "Maximum Payload Violation")
+	require_NoError(t, c.conn.SetReadDeadline(time.Now().Add(time.Second)))
+	_, err := c.reader.ReadByte()
+	require_Error(t, err, io.EOF)
 }
 
 func TestAuthCalloutReauthReplyGrants(t *testing.T) {
@@ -6923,7 +7285,7 @@ func TestAuthCalloutReauthLoginEnds(t *testing.T) {
 func TestAuthCalloutReauthUnavailable(t *testing.T) {
 	f := newReauthTest(t, "TCP")
 	id := f.login(true)
-	natsUnsub(t, f.callouts)
+	natsUnsub(t, f.reauths)
 	natsFlush(t, f.auth)
 	f.checkReply(f.request(id), 503)
 	require_NoError(t, f.target.conn.SetReadDeadline(time.Now().Add(time.Second)))
@@ -6940,6 +7302,8 @@ func TestAuthCalloutReauthFailure(t *testing.T) {
 		{"missing echo", 502},
 		{"wrong echo", 502},
 		{"wrong subject", 502},
+		{"wrong audience", 502},
+		{"malformed response", 502},
 		{"account change", 502},
 		{"subscription limit", 502},
 		{"timeout", 504},
@@ -6953,6 +7317,8 @@ func TestAuthCalloutReauthFailure(t *testing.T) {
 			user := jwt.NewUserClaims(req.UserNkey)
 			user.Audience = "AUTH"
 			switch test.name {
+			case "malformed response":
+				require_NoError(t, m.Respond([]byte("invalid response")))
 			case "denied":
 				resp := jwt.NewAuthorizationResponseClaims(req.UserNkey)
 				resp.Audience, resp.Error = req.Server.ID, "denied"
@@ -6968,6 +7334,11 @@ func TestAuthCalloutReauthFailure(t *testing.T) {
 					id = req.UserNkey
 				case "wrong subject":
 					user.Subject = id
+				case "wrong audience":
+					other, err := nkeys.CreateServer()
+					require_NoError(t, err)
+					req.Server.ID, err = other.PublicKey()
+					require_NoError(t, err)
 				case "account change":
 					user.Audience = "OTHER"
 				case "subscription limit":

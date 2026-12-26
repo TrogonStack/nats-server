@@ -3924,6 +3924,15 @@ func TestOptionsProxyTrustedKeys(t *testing.T) {
 	}
 }
 
+func TestOptionsRequireReauth(t *testing.T) {
+	opts, err := ProcessConfigFile(createConfFile(t, []byte("require_reauth: true")))
+	require_NoError(t, err)
+	require_True(t, opts.RequireReauth)
+	_, err = NewServer(opts)
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "require_reauth")
+}
+
 func TestOptionsProxyRequired(t *testing.T) {
 	conf := createConfFile(t, []byte(`
 		port: -1

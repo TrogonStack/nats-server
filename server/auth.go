@@ -1881,6 +1881,9 @@ func comparePasswords(serverPassword, clientPassword string) bool {
 }
 
 func validateAuth(o *Options) error {
+	if o.RequireReauth && o.AuthCallout == nil && len(o.TrustedKeys) == 0 && len(o.TrustedOperators) == 0 {
+		return fmt.Errorf("require_reauth requires auth_callout or operator mode")
+	}
 	if err := validatePinnedCerts(o.TLSPinnedCerts); err != nil {
 		return err
 	}

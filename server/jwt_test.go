@@ -12839,9 +12839,12 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 		name     string
 		restrict func(*jwt.UserScope)
 	}{
+		{"missing login binding", nil},
+		{"require on reload", nil},
 		{"expiration", nil},
 		{"account change", nil},
 		{"removed signer", nil},
+		{"revoked grant", nil},
 		{"proxy required", func(s *jwt.UserScope) { s.Template.ProxyRequired = true }},
 		{"source", func(s *jwt.UserScope) { s.Template.Src.Set("192.0.2.0/24") }},
 		{"time window", func(s *jwt.UserScope) {
@@ -12855,8 +12858,11 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 			if test.restrict != nil {
 				test.restrict(scope)
 			}
-			f := newJWTRefreshFixture(t, func(a *jwt.AccountClaims) {
+			f := newJWTRefreshFixtureWithOptions(t, func(a *jwt.AccountClaims) {
 				a.SigningKeys.AddScopedSigner(scope)
+			}, func(opts *Options) {
+				opts.RequireReauth = test.name != "require on reload"
+				opts.AuthTimeout = 6 // Keep the last callout pending past the shortened grant.
 			})
 			authKey, authID := createKey(t)
 			serviceUser := jwt.NewUserClaims("auth-service")
@@ -12870,7 +12876,7 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 			require_NoError(t, err)
 			service := natsConnect(t, f.server.ClientURL(), creds, nats.NoReconnect())
 			defer service.Close()
-			requests := natsSubSync(t, service, AuthCalloutSubject)
+			requests := natsSubSync(t, service, "$SYS.REQ.USER.*")
 			natsFlush(t, service)
 			sys := natsConnect(t, f.server.ClientURL(), createUserCreds(t, f.server, f.systemKey), nats.NoReconnect())
 			defer sys.Close()
@@ -12890,20 +12896,14 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 				require_NoError(t, err)
 				require_Equal(t, binding, id)
 				if id == "" {
+					require_Equal(t, m.Subject, "$SYS.REQ.USER.AUTH")
 					id, serverID = user, server.ID
 					require_True(t, opts.JWT != "")
 				} else {
+					require_Equal(t, m.Subject, "$SYS.REQ.USER.REAUTH")
 					require_Equal(t, server.ID, serverID)
 					require_NotEqual(t, user, id)
 					require_True(t, opts.JWT == "" && opts.SignedNonce == "")
-					if test.name == "removed signer" {
-						acc, err := f.server.LookupAccount(f.accountID)
-						require_NoError(t, err)
-						updated := encodeClaim(t, jwt.NewAccountClaims(f.accountID), f.accountID)
-						require_NoError(t, f.server.updateAccountWithClaimJWT(acc, updated))
-						_, known := acc.hasIssuer(scope.Key)
-						require_False(t, known)
-					}
 				}
 				grant := jwt.NewUserClaims(user)
 				grant.Expires = expires
@@ -12915,7 +12915,24 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 				response.Audience = server.ID
 				response.Jwt, err = grant.Encode(signer)
 				require_NoError(t, err)
-				token, err := encodeReauthResponse(response, authKey, id)
+				if binding != "" && (test.name == "removed signer" || test.name == "revoked grant") {
+					acc, err := f.server.LookupAccount(f.accountID)
+					require_NoError(t, err)
+					updated := jwt.NewAccountClaims(f.accountID)
+					if test.name == "revoked grant" {
+						updated.SigningKeys.AddScopedSigner(scope)
+						updated.Revoke(user)
+					}
+					require_NoError(t, f.server.updateAccountWithClaimJWT(acc, encodeClaim(t, updated, f.accountID)))
+					_, known := acc.hasIssuer(scope.Key)
+					require_Equal(t, known, test.name == "revoked grant")
+				}
+				var token string
+				if test.name == "missing login binding" {
+					token, err = response.Encode(authKey)
+				} else {
+					token, err = encodeReauthResponse(response, authKey, id)
+				}
 				require_NoError(t, err)
 				encrypted, err := xkey.Seal([]byte(token), serverKey)
 				require_NoError(t, err)
@@ -12924,24 +12941,54 @@ func TestJWTAuthCalloutReauthOperator(t *testing.T) {
 
 			deadline := time.Now().Add(time.Hour).Unix()
 			c.write(fmt.Sprintf("CONNECT {\"protocol\":1,\"verbose\":false,\"jwt\":%q}\r\n", createBasicAccountBearer(t, authKey)))
+			if test.name == "missing login binding" {
+				c.write("PING\r\n")
+				respond(f.accountKey, deadline)
+				require_Contains(t, c.readFrame().error, "Authorization Violation")
+				return
+			}
 			respond(f.accountKey, deadline)
 			c.requireNoErrors(c.command(""))
 			require_Equal(t, c.connectionInfo().Account, f.accountID)
 			api.subject = fmt.Sprintf("$SYS.REQ.SERVER.%s.REAUTH", serverID)
 
+			if test.name == "require on reload" {
+				opts := f.server.getOpts().Clone()
+				opts.TrustedKeys = nil
+				opts.RequireReauth = true
+				require_NoError(t, f.server.ReloadOptions(opts))
+				c.requireNoErrors(c.command(""))
+				reply := api.request(id)
+				respond(scopedKey, deadline)
+				api.checkReply(reply, 0)
+				c.requireNoErrors(c.command(""))
+
+				// The binding must not outlive permission to place the client in its account.
+				auth.Authorization.AllowedAccounts = nil
+				require_NoError(t, f.server.AccountResolver().Store(authID, encodeClaim(t, auth, authID)))
+				opts = f.server.getOpts().Clone()
+				opts.TrustedKeys = nil
+				require_NoError(t, f.server.ReloadOptions(opts))
+				require_NoError(t, c.conn.SetReadDeadline(time.Now().Add(time.Second)))
+				_, err := io.Copy(io.Discard, c.reader)
+				require_NoError(t, err)
+				return
+			}
+
 			if test.name == "expiration" {
-				earlier := deadline - 1800
-				for _, exp := range []int64{earlier, deadline} {
+				earlier := time.Now().Add(2 * time.Second).Truncate(time.Second)
+				for _, exp := range []int64{earlier.Unix(), deadline, 0} {
 					reply := api.request(id)
 					respond(scopedKey, exp)
 					api.checkReply(reply, 0)
-					target := c.serverClient()
-					target.mu.Lock()
-					actual := target.expires.Unix()
-					target.mu.Unlock()
-					require_Equal(t, actual, earlier)
+					c.requireNoErrors(c.command(""))
 					require_Equal(t, c.connectionInfo().Account, f.accountID)
 				}
+				reply := api.request(id)
+				require_Equal(t, natsNexMsg(t, requests, time.Second).Subject, "$SYS.REQ.USER.REAUTH")
+				require_JWTRefreshExpirationClose(t, c, earlier, "User Authentication Expired")
+				require_False(t, time.Now().Before(earlier))
+				api.checkReply(reply, http.StatusNotFound)
 				return
 			}
 			signer := scopedKey

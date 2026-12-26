@@ -330,6 +330,36 @@ func (o *authCalloutOption) IsAuthCalloutChange() bool {
 	return true
 }
 
+type requireReauthOption struct {
+	noopOption
+}
+
+func (o *requireReauthOption) Apply(s *Server) {
+	if !s.getOpts().RequireReauth {
+		return
+	}
+	// Only the original login can establish a binding.
+	s.accounts.Range(func(_, v any) bool {
+		for _, c := range v.(*Account).getClients() {
+			c.closeCalloutOnReload(nil)
+		}
+		return true
+	})
+}
+
+// Check and mark under the same lock that installs a new login. A nil
+// binding matches only delegated connections without a binding.
+func (c *client) closeCalloutOnReload(binding *calloutBinding) {
+	c.mu.Lock()
+	if !c.flags.isSet(authCallout) || c.reauth != binding || c.isClosed() {
+		c.mu.Unlock()
+		return
+	}
+	c.markConnAsClosed(AuthenticationViolation)
+	c.mu.Unlock()
+	c.closeConnection(AuthenticationViolation)
+}
+
 // usernameOption implements the option interface for the `username` setting.
 type usernameOption struct {
 	authOption
@@ -2666,6 +2696,8 @@ func diffOptions(s *Server, oldOpts, newOpts *Options) ([]option, error) {
 			}
 		case "defaultsentinel":
 			diffOpts = append(diffOpts, &defaultSentinelOption{newValue: newValue.(string)})
+		case "requirereauth":
+			diffOpts = append(diffOpts, &requireReauthOption{})
 		case "systemaccount":
 			if oldValue != DEFAULT_SYSTEM_ACCOUNT || newValue != _EMPTY_ {
 				return nil, fmt.Errorf("%w for %s: old=%v, new=%v",
@@ -3137,7 +3169,19 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 	}
 
 	for _, c := range clients {
-		callout := c.kind == CLIENT && s.trustedKeys == nil && c.isAuthorizedByCallout()
+		var callout bool
+		if c.kind == CLIENT {
+			c.mu.Lock()
+			binding, target := c.reauth, c.acc
+			callout = c.flags.isSet(authCallout) && (s.trustedKeys == nil || binding != nil)
+			c.mu.Unlock()
+			// A bound login no longer holds its original sentinel. Validate
+			// the delegation instead of starting a second login on reload.
+			if callout && s.trustedKeys != nil && !s.validCalloutPlacement(binding, target) {
+				c.closeCalloutOnReload(binding)
+				continue
+			}
+		}
 		// Disconnect any unauthorized clients.
 		// Ignore internal clients and clients already authorized by callout.
 		if (c.kind == CLIENT || c.kind == LEAF) && !callout && !s.isClientAuthorizedWithReload(c, true) {
@@ -3188,6 +3232,19 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
 	// Check that publish retained messages sources are still allowed to publish.
 	// Do this after dealing with JetStream.
 	s.mqttCheckPubRetainedPerms()
+}
+
+func (s *Server) validCalloutPlacement(binding *calloutBinding, target *Account) bool {
+	if target == nil {
+		return false
+	}
+	current, err := s.lookupOrFetchAccount(target.Name, false)
+	if err != nil || current != target || target.removed.Load() || !s.isAccountAllowedByPolicy(target) {
+		return false
+	}
+	auth, err := s.lookupOrFetchAccount(binding.account, false)
+	return err == nil && !auth.removed.Load() && s.isAccountAllowedByPolicy(auth) &&
+		auth.hasExternalAuth() && (auth == target || auth.isAllowedAcount(target.Name))
 }
 
 // Returns true if given client current account has changed (or user

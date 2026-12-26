@@ -2526,7 +2526,13 @@ func TestJetStreamJWTPQImmutableAccountIdentity(t *testing.T) {
 	require_Equal(t, string(pqMsg.Data), "pq-born-msg")
 }
 
-func jwtRefreshJetStreamFixture(t *testing.T) (*jwtRefreshFixture, nats.JetStreamContext) {
+type jetStreamAuthFixture struct {
+	client           *jwtRefreshConnection
+	js               nats.JetStreamContext
+	setAckPermission func(bool)
+}
+
+func jwtRefreshJetStreamFixture(t *testing.T) *jetStreamAuthFixture {
 	t.Helper()
 	f := newJWTRefreshFixtureWithOptions(t, func(claims *jwt.AccountClaims) {
 		claims.Limits.JetStreamLimits = jwt.JetStreamLimits{MemoryStorage: 1024 * 1024, Streams: 1, Consumer: 2}
@@ -2534,24 +2540,61 @@ func jwtRefreshJetStreamFixture(t *testing.T) (*jwtRefreshFixture, nats.JetStrea
 		opts.JetStream, opts.StoreDir = true, t.TempDir()
 		opts.JetStreamMaxMemory, opts.JetStreamMaxStore = 8*1024*1024, 8*1024*1024
 	})
-	admin := f.observer()
+	js := newJetStreamAuthStream(t, f.observer())
+	claims := func(allowAck bool) *jwt.UserClaims {
+		user := f.claims(nil)
+		setJetStreamAuthPermissions(user, allowAck)
+		return user
+	}
+	c := f.connect(claims(true))
+	return &jetStreamAuthFixture{client: c, js: js, setAckPermission: func(allow bool) {
+		t.Helper()
+		c.refresh(claims(allow))
+	}}
+}
+
+func reauthJetStreamFixture(t *testing.T) *jetStreamAuthFixture {
+	t.Helper()
+	storeDir := t.TempDir()
+	f := newReauthTest(t, "TCP")
+	s := f.target.fixture.server
+	require_NoError(t, s.EnableJetStream(&JetStreamConfig{
+		StoreDir: storeDir, MaxMemory: 8 * 1024 * 1024, MaxStore: 8 * 1024 * 1024,
+	}))
+	acc, err := s.LookupAccount("AUTH")
+	require_NoError(t, err)
+	require_NoError(t, acc.EnableJetStream(nil, nil))
+	js := newJetStreamAuthStream(t, f.auth)
+	id := f.login(true)
+	return &jetStreamAuthFixture{client: f.target, js: js, setAckPermission: func(allow bool) {
+		t.Helper()
+		reply := f.request(id)
+		m, req := f.nextCallout(id)
+		user := jwt.NewUserClaims(req.UserNkey)
+		user.Audience = "AUTH"
+		setJetStreamAuthPermissions(user, allow)
+		f.grant(m, req, id, user)
+		f.checkReply(reply, 0)
+	}}
+}
+
+func newJetStreamAuthStream(t *testing.T, admin *nats.Conn) nats.JetStreamContext {
+	t.Helper()
 	js, err := admin.JetStream(nats.MaxWait(time.Second))
 	require_NoError(t, err)
 	_, err = js.AddStream(&nats.StreamConfig{Name: "REFRESH", Subjects: []string{"events"}, Storage: nats.MemoryStorage})
 	require_NoError(t, err)
-	return f, js
+	return js
 }
 
-func jwtRefreshJetStreamClaims(f *jwtRefreshFixture, allowAck bool) *jwt.UserClaims {
-	return f.claims(func(claims *jwt.UserClaims) {
-		claims.Pub.Allow.Add("$JS.API.>")
-		claims.Sub.Allow.Add("deliver.>", "_INBOX.>")
-		if allowAck {
-			claims.Pub.Allow.Add("$JS.ACK.>")
-		} else {
-			claims.Pub.Deny.Add("$JS.ACK.>")
-		}
-	})
+func setJetStreamAuthPermissions(claims *jwt.UserClaims, allowAck bool) {
+	claims.Pub.Allow.Add("$JS.API.>")
+	claims.Sub.Allow.Add("deliver.>", "_INBOX.>")
+	if allowAck {
+		claims.Pub.Allow.Add("$JS.ACK.>")
+	} else {
+		claims.Pub.Deny.Add("$JS.ACK.>")
+	}
 }
 
 func jwtRefreshConsumerState(t *testing.T, js nats.JetStreamContext, consumer string, pending int, waiting int) *nats.ConsumerInfo {
@@ -2576,10 +2619,17 @@ func jwtRefreshPublishRequest(subject, reply string, payload []byte) string {
 }
 
 func TestJetStreamJWTRefreshPushDeliveryAndAcknowledgments(t *testing.T) {
-	f, js := jwtRefreshJetStreamFixture(t)
+	testJetStreamPushDeliveryAndAcknowledgments(t, jwtRefreshJetStreamFixture(t))
+}
+
+func TestJetStreamAuthCalloutReauthPushDeliveryAndAcknowledgments(t *testing.T) {
+	testJetStreamPushDeliveryAndAcknowledgments(t, reauthJetStreamFixture(t))
+}
+
+func testJetStreamPushDeliveryAndAcknowledgments(t *testing.T, f *jetStreamAuthFixture) {
+	c, js := f.client, f.js
 	created, err := js.AddConsumer("REFRESH", &nats.ConsumerConfig{Durable: "PUSH", DeliverSubject: "deliver.push", AckPolicy: nats.AckExplicitPolicy, AckWait: time.Minute})
 	require_NoError(t, err)
-	c := f.connect(jwtRefreshJetStreamClaims(f, true))
 	before := c.connectionInfo()
 	c.requireNoErrors(c.command("SUB deliver.push push\r\n"))
 	checkFor(t, time.Second, 10*time.Millisecond, func() error {
@@ -2602,8 +2652,9 @@ func TestJetStreamJWTRefreshPushDeliveryAndAcknowledgments(t *testing.T) {
 	_, err = js.Publish("events", []byte("pending-before"))
 	require_NoError(t, err)
 	oldDelivery := jwtRefreshIntegrationMessage(t, c, c.command(""), "push")
+	require_Equal(t, string(oldDelivery.payload), "pending-before")
 	jwtRefreshConsumerState(t, js, "PUSH", 1, -1)
-	c.refresh(jwtRefreshJetStreamClaims(f, false))
+	f.setAckPermission(false)
 	require_Equal(t, c.connectionInfo().NumSubs, uint32(1))
 	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish(oldDelivery.reply, "+ACK")), "Publish", oldDelivery.reply)
 	require_True(t, jwtRefreshConsumerState(t, js, "PUSH", 1, -1).PushBound)
@@ -2611,25 +2662,21 @@ func TestJetStreamJWTRefreshPushDeliveryAndAcknowledgments(t *testing.T) {
 	require_NoError(t, err)
 	newDelivery := jwtRefreshIntegrationMessage(t, c, nil, "push")
 	require_Equal(t, string(newDelivery.payload), "after-refresh")
-	jwtRefreshConsumerState(t, js, "PUSH", 2, -1)
-	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish(newDelivery.reply, "+ACK")), "Publish", newDelivery.reply)
-	c.refresh(jwtRefreshJetStreamClaims(f, true))
-	c.requireNoErrors(c.command(jwtRefreshPublish(oldDelivery.reply, "+ACK") + jwtRefreshPublish(newDelivery.reply, "+ACK")))
-	info := jwtRefreshConsumerState(t, js, "PUSH", 0, -1)
-	require_Equal(t, info.Created, created.Created)
-	stream, err := js.StreamInfo("REFRESH")
-	require_NoError(t, err)
-	require_Equal(t, stream.State.Msgs, uint64(3))
-	after := c.connectionInfo()
-	require_Equal(t, after.Cid, before.Cid)
-	require_Equal(t, after.Start, before.Start)
+	f.checkAckRestoration(t, created, before, oldDelivery.reply, newDelivery.reply)
 }
 
 func TestJetStreamJWTRefreshPullDeliveryAndPendingFetch(t *testing.T) {
-	f, js := jwtRefreshJetStreamFixture(t)
+	testJetStreamPullDeliveryAndPendingFetch(t, jwtRefreshJetStreamFixture(t))
+}
+
+func TestJetStreamAuthCalloutReauthPullDeliveryAndPendingFetch(t *testing.T) {
+	testJetStreamPullDeliveryAndPendingFetch(t, reauthJetStreamFixture(t))
+}
+
+func testJetStreamPullDeliveryAndPendingFetch(t *testing.T, f *jetStreamAuthFixture) {
+	c, js := f.client, f.js
 	created, err := js.AddConsumer("REFRESH", &nats.ConsumerConfig{Durable: "PULL", AckPolicy: nats.AckExplicitPolicy, AckWait: time.Minute})
 	require_NoError(t, err)
-	c := f.connect(jwtRefreshJetStreamClaims(f, true))
 	before := c.connectionInfo()
 	c.requireNoErrors(c.command("SUB _INBOX.fetch pull\r\n"))
 	next := "$JS.API.CONSUMER.MSG.NEXT.REFRESH.PULL"
@@ -2651,7 +2698,7 @@ func TestJetStreamJWTRefreshPullDeliveryAndPendingFetch(t *testing.T) {
 	oldDelivery := jwtRefreshIntegrationMessage(t, c, fetch(2), "pull")
 	require_Equal(t, string(oldDelivery.payload), "pending-before")
 	jwtRefreshConsumerState(t, js, "PULL", 1, 1)
-	c.refresh(jwtRefreshJetStreamClaims(f, false))
+	f.setAckPermission(false)
 	require_Equal(t, c.connectionInfo().NumSubs, uint32(1))
 	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish(oldDelivery.reply, "+ACK")), "Publish", oldDelivery.reply)
 	jwtRefreshConsumerState(t, js, "PULL", 1, 1)
@@ -2659,11 +2706,20 @@ func TestJetStreamJWTRefreshPullDeliveryAndPendingFetch(t *testing.T) {
 	require_NoError(t, err)
 	newDelivery := jwtRefreshIntegrationMessage(t, c, nil, "pull")
 	require_Equal(t, string(newDelivery.payload), "after-refresh")
-	jwtRefreshConsumerState(t, js, "PULL", 2, 0)
-	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish(newDelivery.reply, "+ACK")), "Publish", newDelivery.reply)
-	c.refresh(jwtRefreshJetStreamClaims(f, true))
-	c.requireNoErrors(c.command(jwtRefreshPublish(oldDelivery.reply, "+ACK") + jwtRefreshPublish(newDelivery.reply, "+ACK")))
-	info := jwtRefreshConsumerState(t, js, "PULL", 0, 0)
+	f.checkAckRestoration(t, created, before, oldDelivery.reply, newDelivery.reply)
+}
+
+func (f *jetStreamAuthFixture) checkAckRestoration(t *testing.T, created *nats.ConsumerInfo, before *ConnInfo, oldReply, newReply string) {
+	t.Helper()
+	c, js := f.client, f.js
+	require_JWTRefreshPermissionError(t, c.command(jwtRefreshPublish(newReply, "+ACK")), "Publish", newReply)
+	info := jwtRefreshConsumerState(t, js, created.Name, 2, 0)
+	require_Equal(t, info.AckFloor.Stream, uint64(1))
+	f.setAckPermission(true)
+	c.requireNoErrors(c.command(jwtRefreshPublish(oldReply, "+ACK") + jwtRefreshPublish(newReply, "+ACK")))
+	info = jwtRefreshConsumerState(t, js, created.Name, 0, 0)
+	require_Equal(t, info.AckFloor.Stream, uint64(3))
+	require_Equal(t, info.Delivered.Consumer, uint64(3))
 	require_Equal(t, info.Created, created.Created)
 	stream, err := js.StreamInfo("REFRESH")
 	require_NoError(t, err)

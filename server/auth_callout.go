@@ -30,6 +30,7 @@ import (
 
 const (
 	AuthCalloutSubject    = "$SYS.REQ.USER.AUTH"
+	AuthReauthSubject     = "$SYS.REQ.USER.REAUTH"
 	AuthRequestSubject    = "nats-authorization-request"
 	AuthRequestXKeyHeader = "Nats-Server-Xkey"
 
@@ -190,17 +191,23 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
 
 func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trustedProxy bool, ujwt string, reauth *reauthCallout) (authorized bool, errStr string) {
 	isOperatorMode := s.isOperatorMode()
+	canBind := c.kind == CLIENT && !c.isMqtt()
+	if opts.RequireReauth && !canBind {
+		return false, "Connection does not support reauthorization"
+	}
 
 	// this is the account the user connected in, or the one running the callout
+	requestSubject := AuthCalloutSubject
 	var acc *Account
 	if reauth != nil {
+		requestSubject = AuthReauthSubject
 		var err error
 		acc, err = s.LookupAccount(reauth.binding.account)
 		if err != nil || (isOperatorMode && !acc.hasExternalAuth()) ||
 			(!isOperatorMode && (opts.AuthCallout == nil || opts.AuthCallout.Account != reauth.binding.account)) {
 			return false, "Auth callout unavailable"
 		}
-		if !acc.SubscriptionInterest(AuthCalloutSubject) && !s.hasGatewayInterest(acc.Name, AuthCalloutSubject) {
+		if !acc.SubscriptionInterest(requestSubject) && !s.hasGatewayInterest(acc.Name, requestSubject) {
 			return false, "No auth callout responder"
 		}
 	} else if !isOperatorMode && opts.AuthCallout != nil && opts.AuthCallout.Account != _EMPTY_ {
@@ -297,7 +304,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 	reply := s.newRespInbox()
 	s.mu.RUnlock()
 	respCh := make(chan string, 1)
-	var id string
+	var binding *calloutBinding
 	var denied bool
 	var replied atomic.Bool
 	var raccGen, targetGen uint64
@@ -395,9 +402,12 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 			return nil, _EMPTY_, fmt.Errorf("auth callout service returned an error: %v", cr.Error)
 		}
 
-		id, err = reauthID(string(msg))
+		id, err := reauthID(string(msg))
 		if err != nil || (reauth != nil && id != reauth.binding.id) || (reauth == nil && id != _EMPTY_ && id != pub) {
 			return nil, _EMPTY_, errors.New("invalid auth callout reauth_id")
+		}
+		if reauth == nil && canBind && id != _EMPTY_ {
+			binding = &calloutBinding{id: id, account: account, proxyRequired: proxyRequired, trustedProxy: trustedProxy}
 		}
 
 		// Parse and verify the returned User JWT using the issuing account's keys.
@@ -651,6 +661,11 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		// the permissions are already set on the client, this prevents a decode
 		// on c.RegisterNKeyUser which would have wrong values
 		c.mu.Lock()
+		if binding == nil && (opts.RequireReauth || s.getOpts().RequireReauth) {
+			c.mu.Unlock()
+			reject("Missing required auth callout reauth_id")
+			return
+		}
 		c.opts.JWT = _EMPTY_
 		c.mu.Unlock()
 
@@ -671,7 +686,6 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		}
 
 		c.mu.Lock()
-		c.flags.set(authCallout)
 		// Clear sentinel pubKey unconditionally so allowed_algorithms reload does not
 		// mistake the sentinel's classical subject for an NKey-authenticated user.
 		c.pubKey = _EMPTY_
@@ -808,7 +822,7 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 	}
 
 	// Send out our request.
-	if err := s.sendInternalAccountMsgWithReply(acc, AuthCalloutSubject, reply, hdr, req, false); err != nil {
+	if err := s.sendInternalAccountMsgWithReply(acc, requestSubject, reply, hdr, req, false); err != nil {
 		errStr = fmt.Sprintf("Error sending authorization request: %v", err)
 		s.Debugf(errStr)
 		return false, errStr
@@ -828,11 +842,20 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 		}
 		if authorized = errStr == _EMPTY_; !authorized {
 			s.Warnf(errStr)
-		} else if id != _EMPTY_ && c.kind == CLIENT && !c.isMqtt() {
+		} else {
+			// Only the waiting login may publish the binding. Recheck the
+			// current policy under the same lock used by the reload scan.
 			c.mu.Lock()
-			if !c.isClosed() {
-				c.reauth = &calloutBinding{id: id, account: acc.Name, proxyRequired: proxyRequired, trustedProxy: trustedProxy}
+			if c.isClosed() {
+				c.mu.Unlock()
+				return false, "Client login ended"
 			}
+			if binding == nil && s.getOpts().RequireReauth {
+				c.mu.Unlock()
+				return false, "Missing required auth callout reauth_id"
+			}
+			c.flags.set(authCallout)
+			c.reauth = binding
 			c.mu.Unlock()
 		}
 	case <-canceled:
@@ -898,11 +921,11 @@ func (c *client) shortenAuthDeadline(claims *jwt.UserClaims) error {
 func (c *client) denyAuthCalloutSubjects(authUser bool) {
 	// Auth users receive the requests and reply to them, but must not send requests.
 	if authUser {
-		c.mergeDenyPermissions(pub, []string{AuthCalloutSubject})
+		c.mergeDenyPermissions(pub, []string{AuthCalloutSubject, AuthReauthSubject})
 		return
 	}
 	// Callout users must not see or answer other users' requests and replies.
-	c.mergeDenyPermissions(both, []string{AuthCalloutSubject, authCalloutReplySubjects})
+	c.mergeDenyPermissions(both, []string{AuthCalloutSubject, AuthReauthSubject, authCalloutReplySubjects})
 }
 
 // Fill in client information for the request.
