@@ -116,10 +116,11 @@ func reauthID(token string) (string, error) {
 // Each REAUTH has its own result. A late callback must never write to
 // another request for the same login.
 type reauthCallout struct {
-	binding *calloutBinding
-	code    int
-	grant   *NkeyUser
-	claims  *jwt.UserClaims
+	binding   *calloutBinding
+	code      int
+	clientErr coreErrorCode
+	grant     *NkeyUser
+	claims    *jwt.UserClaims
 }
 
 func (s *Server) reauthorizeClient(cid uint64, id string) *ApiError {
@@ -141,7 +142,7 @@ func (s *Server) reauthorizeClient(cid uint64, id string) *ApiError {
 	b.pending = make(chan struct{})
 	c.mu.Unlock()
 
-	req := &reauthCallout{binding: b, code: http.StatusServiceUnavailable}
+	req := &reauthCallout{binding: b, code: http.StatusServiceUnavailable, clientErr: coreAuthorization}
 	authorized, _ := s.runAuthCallout(c, s.getOpts(), b.proxyRequired, b.trustedProxy, _EMPTY_, req)
 	c.mu.Lock()
 	if c.reauth != b || c.isClosed() || c.authDeadlinePassed() {
@@ -154,7 +155,7 @@ func (s *Server) reauthorizeClient(cid uint64, id string) *ApiError {
 		return nil
 	}
 	// Mark this login closed before a repeated CONNECT can replace it.
-	c.enqueueProto([]byte("-ERR 'Authorization Violation'\r\n"))
+	c.enqueueError(coreError{Code: req.clientErr}, "Authorization Violation")
 	c.markConnAsClosed(AuthenticationViolation)
 	c.mu.Unlock()
 	c.closeConnection(AuthenticationViolation)
@@ -867,7 +868,14 @@ func (s *Server) runAuthCallout(c *client, opts *Options, proxyRequired, trusted
 				reauth.code = http.StatusForbidden
 				return false, errStr
 			}
-			if reauth.grant == nil || reauth.apply(c, opts, acc, &policy) != nil {
+			if reauth.grant == nil {
+				reauth.code = http.StatusBadGateway
+				return false, errStr
+			}
+			if err := reauth.apply(c, opts, acc, &policy); err != nil {
+				if err == ErrTooManySubs {
+					reauth.clientErr = coreSubLimitReduced
+				}
 				reauth.code = http.StatusBadGateway
 				return false, errStr
 			}

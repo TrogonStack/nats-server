@@ -1695,7 +1695,7 @@ func (c *client) processRemoteSub(argo []byte, leafSub, hasOrigin bool) (err err
 	// Check if we have a maximum on the number of subscriptions.
 	if c.subsAtLimit() {
 		c.mu.Unlock()
-		c.maxSubsExceeded()
+		c.maxSubsExceeded(nil)
 		return nil
 	}
 

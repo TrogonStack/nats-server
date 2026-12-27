@@ -14,9 +14,85 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 )
+
+// Core NATS -ERR codes are part of the wire protocol (ADR-7).
+type coreErrorCode uint16
+
+const (
+	coreSubDenied           coreErrorCode = 30001
+	coreSubRevoked          coreErrorCode = 30002
+	corePubDenied           coreErrorCode = 30003
+	coreSubLimit            coreErrorCode = 30004
+	coreSubLimitReduced     coreErrorCode = 30005
+	coreMaxPayload          coreErrorCode = 30006
+	coreMaxSubTokens        coreErrorCode = 30007
+	coreInvalidSubSubject   coreErrorCode = 30008
+	coreInvalidPubSubject   coreErrorCode = 30009
+	coreReplyDenied         coreErrorCode = 30010
+	coreStaleConnection     coreErrorCode = 30011
+	coreMaxConnections      coreErrorCode = 30012
+	coreMaxAccountConns     coreErrorCode = 30013
+	coreAuthorization       coreErrorCode = 30014
+	coreUserExpired         coreErrorCode = 30015
+	coreAccountExpired      coreErrorCode = 30016
+	coreUserRevoked         coreErrorCode = 30017
+	coreUnknownOperation    coreErrorCode = 30018
+	coreMaxControlLine      coreErrorCode = 30019
+	coreInvalidProtocol     coreErrorCode = 30020
+	coreNoRespondersNoHdrs  coreErrorCode = 30021
+	coreAccountRegistration coreErrorCode = 30022
+	coreUnclassified        coreErrorCode = 30023
+)
+
+const maxCoreErrorLine = 32 * 1024
+
+type coreError struct {
+	Code    coreErrorCode `json:"err_code"`
+	SID     string        `json:"sid,omitempty"`
+	Subject string        `json:"subject,omitempty"`
+	Queue   string        `json:"queue,omitempty"`
+}
+
+// Keep the legacy diagnostic out of the object. It may contain a protocol
+// snippet, a reply address or a subject after account mapping.
+func (e coreError) frame() []byte {
+	switch e.Code {
+	case coreSubDenied, coreSubRevoked, coreSubLimit, coreMaxSubTokens, coreInvalidSubSubject:
+		if e.SID == _EMPTY_ || e.Subject == _EMPTY_ {
+			return nil
+		}
+	case corePubDenied, coreInvalidPubSubject, coreReplyDenied:
+		if e.Subject == _EMPTY_ {
+			return nil
+		}
+	case coreSubLimitReduced, coreMaxPayload, coreStaleConnection, coreMaxConnections,
+		coreMaxAccountConns, coreAuthorization, coreUserExpired, coreAccountExpired,
+		coreUserRevoked, coreUnknownOperation, coreMaxControlLine, coreInvalidProtocol,
+		coreNoRespondersNoHdrs, coreAccountRegistration, coreUnclassified:
+	default:
+		return nil
+	}
+	// encoding/json replaces invalid UTF-8, which could change the identity
+	// of a subscription. Bound the input before allocating the escaped form.
+	if len(e.SID)+len(e.Subject)+len(e.Queue) > maxCoreErrorLine ||
+		!utf8.ValidString(e.SID) || !utf8.ValidString(e.Subject) || !utf8.ValidString(e.Queue) {
+		return nil
+	}
+	const prefix = "-ERR "
+	b, err := json.Marshal(e)
+	if err != nil || len(prefix)+len(b)+LEN_CR_LF > maxCoreErrorLine {
+		return nil
+	}
+	line := make([]byte, 0, len(prefix)+len(b)+LEN_CR_LF)
+	line = append(line, prefix...)
+	line = append(line, b...)
+	return append(line, _CRLF_...)
+}
 
 var (
 	// ErrConnectionClosed represents an error condition on a closed connection.

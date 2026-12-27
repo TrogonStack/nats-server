@@ -4456,14 +4456,12 @@ importLoop:
 		if ac.Revocations != nil && nkeyUserID != _EMPTY_ && (issuedAt > 0 || theJWT != _EMPTY_) {
 			seconds, ok := ac.Revocations[jwt.All]
 			if ok && seconds >= issuedAt {
-				c.sendErrAndDebug("User Authentication Revoked")
-				c.closeConnection(Revocation)
+				c.authRevoked()
 				continue
 			}
 			seconds, ok = ac.Revocations[nkeyUserID]
 			if ok && seconds >= issuedAt {
-				c.sendErrAndDebug("User Authentication Revoked")
-				c.closeConnection(Revocation)
+				c.authRevoked()
 				continue
 			}
 		}

@@ -14299,6 +14299,44 @@ func TestJWTRefreshReportsEachRevokedSubscriptionSID(t *testing.T) {
 	require_JWTRefreshMessage(t, frames, "kept", "after")
 }
 
+func TestJWTRefreshStructuredErrors(t *testing.T) {
+	f := newJWTRefreshFixture(t, nil)
+	c := f.dial()
+	c.requireNoErrors(c.command(jwtRefreshTransportProtocol(t, c, f.claims(nil), func(opts *ClientOpts) {
+		opts.Protocol = ClientProtoInfo
+		opts.StructuredErrors = true
+	})))
+	c.requireNoErrors(c.command("SUB orders workers 7\r\nSUB orders workers 07\r\nSUB orders billing kept\r\n"))
+
+	candidate := f.claims(func(uc *jwt.UserClaims) {
+		uc.Sub.Deny.Add("orders workers")
+		uc.Limits.Subs = 1
+	})
+	frames := c.command(encodeJWTRefreshOptions(t, f, c, candidate, ClientProtoInfo))
+	require_Len(t, len(frames), 3)
+	remaining := map[string]bool{"7": true, "07": true}
+	for _, frame := range frames[:2] {
+		require_Equal(t, frame.op, "-ERR")
+		var removed struct{ SID string }
+		require_NoError(t, json.Unmarshal([]byte(frame.error), &removed))
+		require_True(t, remaining[removed.SID])
+		delete(remaining, removed.SID)
+		require_StructuredError(t, frame.error, fmt.Sprintf(`{"err_code":30002,"sid":%q,"subject":"orders","queue":"workers"}`, removed.SID))
+	}
+	require_JWTRefreshInfo(t, c, frames[2:])
+
+	frames = c.command("SUB orders extra\r\n" + jwtRefreshPublish("orders", "after"))
+	require_Len(t, len(frames), 2)
+	require_StructuredError(t, frames[0].error, `{"err_code":30004,"sid":"extra","subject":"orders"}`)
+	require_JWTRefreshMessage(t, frames[1:], "kept", "after")
+
+	reduced := f.claims(func(uc *jwt.UserClaims) { uc.Limits.Subs = 0 })
+	c.write(encodeJWTRefreshOptions(t, f, c, reduced, ClientProtoInfo))
+	require_StructuredError(t, c.readFrame().error, `{"err_code":30005}`)
+	_, err := c.reader.ReadByte()
+	require_Equal(t, err, io.EOF)
+}
+
 func TestJWTRefreshSubscriptionLimitAfterPruning(t *testing.T) {
 	for _, limit := range []int64{2, 1} {
 		t.Run(fmt.Sprintf("limit-%d", limit), func(t *testing.T) {

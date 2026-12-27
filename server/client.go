@@ -303,7 +303,8 @@ type client struct {
 	repliesSincePrune uint16
 	lastReplyPrune    time.Time
 
-	headers bool
+	headers          bool
+	structuredErrors bool // Set only after the initial CONNECT succeeds.
 
 	rtt      time.Duration
 	rttStart time.Time
@@ -699,6 +700,8 @@ type ClientOpts struct {
 	Headers      bool   `json:"headers,omitempty"`
 	NoResponders bool   `json:"no_responders,omitempty"`
 
+	StructuredErrors bool `json:"structured_errors,omitempty"`
+
 	// Routes and Leafnodes only
 	Import *SubjectPermission `json:"import,omitempty"`
 	Export *SubjectPermission `json:"export,omitempty"`
@@ -872,7 +875,7 @@ func (c *client) reportErrRegisterAccount(acc *Account, err error) {
 		return
 	}
 	c.Errorf("Problem registering with account %q: %s", acc.Name, err)
-	c.sendErr("Failed Account Registration")
+	c.sendCoreErr(coreAccountRegistration, "Failed Account Registration")
 }
 
 // Kind returns the client kind and will be one of the defined constants like CLIENT, ROUTER, GATEWAY, LEAF
@@ -983,7 +986,7 @@ func (c *client) applyAccountLimits() {
 	c.setAccountLimits()
 	if c.msubs != jwt.NoLimit && len(c.subs) > int(c.msubs) {
 		go func() {
-			c.maxSubsExceeded()
+			c.maxSubsExceeded(nil)
 			time.Sleep(20 * time.Millisecond)
 			c.closeConnection(MaxSubscriptionsExceeded)
 		}()
@@ -2682,7 +2685,7 @@ func (c *client) processConnect(arg []byte) error {
 	case CLIENT:
 		// Check client protocol request if it exists.
 		if proto < ClientProtoZero || proto > ClientProtoInfo {
-			c.sendErr(ErrBadClientProtocol.Error())
+			c.sendCoreErr(coreInvalidProtocol, ErrBadClientProtocol.Error())
 			c.closeConnection(BadClientProtocolVersion)
 			return ErrBadClientProtocol
 		}
@@ -2690,9 +2693,12 @@ func (c *client) processConnect(arg []byte) error {
 		// they have header support on as well.
 		c.mu.Lock()
 		misMatch := c.opts.NoResponders && !c.headers
+		if firstConnect && !misMatch && !c.isMqtt() {
+			c.structuredErrors = c.opts.StructuredErrors
+		}
 		c.mu.Unlock()
 		if misMatch {
-			c.sendErr(ErrNoRespondersRequiresHeaders.Error())
+			c.sendCoreErr(coreNoRespondersNoHdrs, ErrNoRespondersRequiresHeaders.Error())
 			c.closeConnection(NoRespondersRequiresHeaders)
 			return ErrNoRespondersRequiresHeaders
 		}
@@ -2721,7 +2727,7 @@ func (c *client) processJWTRefresh(opts *ClientOpts, proto int, verbose bool) er
 	if err := c.srv.refreshClientJWT(c, opts); err != nil {
 		switch err {
 		case ErrTooManySubs:
-			c.maxSubsExceeded()
+			c.maxSubsExceeded(nil)
 			c.closeConnection(MaxSubscriptionsExceeded)
 		case ErrConnectionClosed:
 			return err
@@ -2747,19 +2753,29 @@ func (c *client) sendErrAndDebug(err string) {
 	c.RateLimitDebugf(err)
 }
 
+func (c *client) sendAuthErr(code coreErrorCode, err string) {
+	c.sendCoreErr(code, err)
+	c.RateLimitDebugf(err)
+}
+
 func (c *client) authTimeout() {
 	c.sendErrAndDebug("Authentication Timeout")
 	c.closeConnection(AuthenticationTimeout)
 }
 
 func (c *client) authExpired() {
-	c.sendErrAndDebug("User Authentication Expired")
+	c.sendAuthErr(coreUserExpired, "User Authentication Expired")
 	c.closeConnection(AuthenticationExpired)
 }
 
 func (c *client) accountAuthExpired() {
-	c.sendErrAndDebug("Account Authentication Expired")
+	c.sendAuthErr(coreAccountExpired, "Account Authentication Expired")
 	c.closeConnection(AuthenticationExpired)
+}
+
+func (c *client) authRevoked() {
+	c.sendAuthErr(coreUserRevoked, "User Authentication Revoked")
+	c.closeConnection(Revocation)
 }
 
 func (c *client) authViolation() {
@@ -2782,31 +2798,37 @@ func (c *client) authViolation() {
 		c.mqttEnqueueConnAck(mqttConnAckRCNotAuthorized, false)
 	} else {
 		// Send this to client, regardless of the authErr override.
-		c.sendErr("Authorization Violation")
+		c.sendCoreErr(coreAuthorization, "Authorization Violation")
 	}
 	c.closeConnection(reason)
 }
 
 func (c *client) maxAccountConnExceeded() {
-	c.sendErrAndErr(ErrTooManyAccountConnections.Error())
+	c.sendCoreErr(coreMaxAccountConns, ErrTooManyAccountConnections.Error())
+	c.RateLimitErrorf(ErrTooManyAccountConnections.Error())
 	c.closeConnection(MaxAccountConnectionsExceeded)
 }
 
 func (c *client) maxConnExceeded() {
-	c.sendErrAndErr(ErrTooManyConnections.Error())
+	c.sendCoreErr(coreMaxConnections, ErrTooManyConnections.Error())
+	c.RateLimitErrorf(ErrTooManyConnections.Error())
 	c.closeConnection(MaxConnectionsExceeded)
 }
 
-func (c *client) maxSubsExceeded() {
+func (c *client) maxSubsExceeded(sub *subscription) {
 	if c.acc.shouldLogMaxSubErr() {
 		c.Errorf(ErrTooManySubs.Error())
 	}
-	c.sendErr(ErrTooManySubs.Error())
+	if sub != nil {
+		c.sendSubErr(coreSubLimit, sub, ErrTooManySubs.Error())
+	} else {
+		c.sendCoreErr(coreSubLimitReduced, ErrTooManySubs.Error())
+	}
 }
 
 func (c *client) maxPayloadViolation(sz int, max int32) {
 	c.Errorf("%s: %d vs %d", ErrMaxPayload.Error(), sz, max)
-	c.sendErr("Maximum Payload Violation")
+	c.sendCoreErr(coreMaxPayload, "Maximum Payload Violation")
 	c.closeConnection(MaxPayloadExceeded)
 }
 
@@ -2955,6 +2977,7 @@ func (c *client) sendPing() {
 // Assume lock is held.
 func (c *client) generateClientInfoJSON(info Info, includeClientIP bool) []byte {
 	info.CID = c.cid
+	info.StructuredErrors = c.kind == CLIENT && !c.isMqtt()
 	info.JWTRefresh = c.kind == CLIENT && c.srv != nil && c.srv.isOperatorMode()
 	if includeClientIP {
 		info.ClientIP = c.host
@@ -2987,14 +3010,56 @@ func (c *client) sendAsyncInfo(info Info) {
 }
 
 func (c *client) sendErr(err string) {
+	c.sendCoreErr(coreUnclassified, err)
+}
+
+func (c *client) sendCoreErr(code coreErrorCode, legacy string) {
+	c.sendProtocolError(coreError{Code: code}, legacy)
+}
+
+func (c *client) sendSubErr(code coreErrorCode, sub *subscription, legacy string) {
+	c.sendProtocolError(coreError{
+		Code:    code,
+		SID:     bytesToString(sub.sid),
+		Subject: bytesToString(sub.subject),
+		Queue:   bytesToString(sub.queue),
+	}, legacy)
+}
+
+func (c *client) sendPubErr(code coreErrorCode, legacy string) {
+	subject := c.pa.subject
+	if len(c.pa.mapped) > 0 {
+		subject = c.pa.mapped
+	}
+	c.sendProtocolError(coreError{Code: code, Subject: bytesToString(subject)}, legacy)
+}
+
+func (c *client) sendProtocolError(e coreError, legacy string) {
 	c.mu.Lock()
+	c.enqueueError(e, legacy)
+	c.mu.Unlock()
+}
+
+// Lock held on entry. Timer and reauthorization paths already hold c.mu.
+func (c *client) enqueueError(e coreError, legacy string) {
+	if c.structuredErrors {
+		line := e.frame()
+		if line == nil {
+			c.markConnAsClosed(ProtocolViolation)
+			return
+		}
+		if c.trace {
+			c.traceOutOp("-ERR", line[len("-ERR "):len(line)-LEN_CR_LF])
+		}
+		c.enqueueProto(line)
+		return
+	}
 	if c.trace {
-		c.traceOutOp("-ERR", []byte(err))
+		c.traceOutOp("-ERR", []byte(legacy))
 	}
 	if !c.isMqtt() {
-		c.enqueueProto([]byte(fmt.Sprintf(errProto, err)))
+		c.enqueueProto([]byte(fmt.Sprintf(errProto, legacy)))
 	}
-	c.mu.Unlock()
 }
 
 func (c *client) sendOK() {
@@ -3204,7 +3269,7 @@ func (c *client) processHeaderPub(arg, remaining []byte) error {
 		return ErrMaxPayload
 	}
 	if c.opts.Pedantic && !IsValidLiteralSubject(bytesToString(c.pa.subject)) {
-		c.sendErr("Invalid Publish Subject")
+		c.sendPubErr(coreInvalidPubSubject, "Invalid Publish Subject")
 	}
 	return nil
 }
@@ -3257,7 +3322,7 @@ func (c *client) processPub(arg []byte) error {
 		return ErrMaxPayload
 	}
 	if c.opts.Pedantic && !IsValidLiteralSubject(bytesToString(c.pa.subject)) {
-		c.sendErr("Invalid Publish Subject")
+		c.sendPubErr(coreInvalidPubSubject, "Invalid Publish Subject")
 	}
 	return nil
 }
@@ -3374,7 +3439,7 @@ func (c *client) processSubEx(subject, queue, bsid []byte, cb msgHandler, noForw
 	// Check if we have a maximum on the number of subscriptions.
 	if c.subsAtLimit() {
 		c.mu.Unlock()
-		c.maxSubsExceeded()
+		c.maxSubsExceeded(sub)
 		return nil, ErrTooManySubs
 	}
 
@@ -3402,7 +3467,7 @@ func (c *client) processSubEx(subject, queue, bsid []byte, cb msgHandler, noForw
 	c.mu.Unlock()
 
 	if err != nil {
-		c.sendErr("Invalid Subject")
+		c.sendSubErr(coreInvalidSubSubject, sub, "Invalid Subject")
 		return nil, ErrMalformedSubject
 	} else if c.opts.Verbose && kind != SYSTEM {
 		c.sendOK()
@@ -6333,7 +6398,7 @@ func (c *client) pubPermissionViolation(subject []byte) {
 	if mt, _ := c.isMsgTraceEnabled(); mt != nil {
 		mt.setIngressError(errTxt)
 	}
-	c.sendErr(errTxt)
+	c.sendPubErr(corePubDenied, errTxt)
 	c.Errorf("Publish Violation - Subject %q", subject)
 }
 
@@ -6346,7 +6411,7 @@ func (c *client) subPermissionViolation(sub *subscription) {
 		logTxt = fmt.Sprintf("Subscription Violation - Subject %q, Queue: %q, SID %s", sub.subject, sub.queue, sub.sid)
 	}
 
-	c.sendErr(errTxt)
+	c.sendSubErr(coreSubDenied, sub, errTxt)
 	c.Errorf(logTxt)
 }
 
@@ -6355,14 +6420,14 @@ func (c *client) replySubjectViolation(reply []byte) {
 	if mt, _ := c.isMsgTraceEnabled(); mt != nil {
 		mt.setIngressError(errTxt)
 	}
-	c.sendErr(errTxt)
+	c.sendPubErr(coreReplyDenied, errTxt)
 	c.Errorf("Publish Violation - Reply %q", reply)
 }
 
 func (c *client) maxTokensViolation(sub *subscription) {
 	errTxt := fmt.Sprintf("Permissions Violation for Subscription to %q, too many tokens", sub.subject)
 	logTxt := fmt.Sprintf("Subscription Violation Too Many Tokens - Subject %q, SID %s", sub.subject, sub.sid)
-	c.sendErr(errTxt)
+	c.sendSubErr(coreMaxSubTokens, sub, errTxt)
 	c.Errorf(logTxt)
 }
 
@@ -6424,7 +6489,7 @@ func (c *client) processPingTimer() {
 		}
 		if c.ping.out+1 > maxPingsOut {
 			c.Debugf("Stale Client Connection - Closing")
-			c.enqueueProto([]byte(fmt.Sprintf(errProto, "Stale Connection")))
+			c.enqueueError(coreError{Code: coreStaleConnection}, "Stale Connection")
 			c.mu.Unlock()
 			c.closeConnection(StaleConnection)
 			return
@@ -6465,7 +6530,7 @@ func (c *client) watchForStaleConnection(pingInterval time.Duration, pingMax int
 	c.ping.tmr = time.AfterFunc(pingInterval*time.Duration(pingMax+1), func() {
 		c.mu.Lock()
 		c.Debugf("Stale Client Connection - Closing")
-		c.enqueueProto([]byte(fmt.Sprintf(errProto, "Stale Connection")))
+		c.enqueueError(coreError{Code: coreStaleConnection}, "Stale Connection")
 		c.mu.Unlock()
 		c.closeConnection(StaleConnection)
 	})
@@ -6720,10 +6785,10 @@ func (c *client) reportRemovedSub(sub *subscription) {
 	user := c.getAuthUser()
 	c.mu.Unlock()
 	if len(sub.queue) > 0 {
-		c.sendErr(fmt.Sprintf("Permissions Violation for Subscription to %q using queue %q (sid %q)", sub.subject, sub.queue, sub.sid))
+		c.sendSubErr(coreSubRevoked, sub, fmt.Sprintf("Permissions Violation for Subscription to %q using queue %q (sid %q)", sub.subject, sub.queue, sub.sid))
 		c.srv.Noticef("Removed sub %q using queue %q (sid %q) for %s - not authorized", sub.subject, sub.queue, sub.sid, user)
 	} else {
-		c.sendErr(fmt.Sprintf("Permissions Violation for Subscription to %q (sid %q)", sub.subject, sub.sid))
+		c.sendSubErr(coreSubRevoked, sub, fmt.Sprintf("Permissions Violation for Subscription to %q (sid %q)", sub.subject, sub.sid))
 		c.srv.Noticef("Removed sub %q (sid %q) for %s - not authorized", sub.subject, sub.sid, user)
 	}
 }
