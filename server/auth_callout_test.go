@@ -6642,9 +6642,14 @@ func (f *reauthTest) grant(m *nats.Msg, req *jwt.AuthorizationRequestClaims, id 
 }
 
 func (f *reauthTest) login(optIn bool) string {
+	f.t.Helper()
+	return f.loginWithConnect(optIn, `{"user":"carol","verbose":false,"echo":true}`)
+}
+
+func (f *reauthTest) loginWithConnect(optIn bool, opts string) string {
 	t := f.t
 	t.Helper()
-	f.target.write("CONNECT {\"user\":\"carol\",\"verbose\":false,\"echo\":true}\r\n")
+	f.target.write("CONNECT " + opts + "\r\n")
 	m, req := f.nextCallout("")
 	if _, ws := f.target.conn.(*jwtRefreshWebsocketConn); ws {
 		require_True(t, req.ConnectOptions.Password != "")
@@ -7186,6 +7191,51 @@ func TestAuthCalloutReauthDuplicateQueueSubscriptions(t *testing.T) {
 	frames = c.command(jwtRefreshPublish("alerts", "visible"))
 	require_Len(t, len(frames), 1)
 	require_JWTRefreshMessage(t, frames, "kept", "visible")
+}
+
+func TestAuthCalloutReauthStructuredErrors(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	id := f.loginWithConnect(true, `{"user":"carol","verbose":false,"echo":true,"structured_errors":true}`)
+	c := f.target
+	c.requireNoErrors(c.command("SUB alerts workers 07\r\n"))
+
+	reply := f.request(id)
+	m, req := f.nextCallout(id)
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience = "AUTH"
+	user.Sub.Deny.Add("alerts workers")
+	f.grant(m, req, id, user)
+	f.checkReply(reply, 0)
+	frames := c.command("")
+	require_Len(t, len(frames), 1)
+	require_StructuredError(t, frames[0].error, `{"err_code":30002,"sid":"07","subject":"alerts","queue":"workers"}`)
+
+	reply = f.request(id)
+	m, req = f.nextCallout(id)
+	resp := jwt.NewAuthorizationResponseClaims(req.UserNkey)
+	resp.Audience, resp.Error = req.Server.ID, "denied"
+	token, err := encodeReauthResponse(resp, f.signer, id)
+	require_NoError(t, err)
+	require_NoError(t, m.Respond([]byte(token)))
+	f.checkReply(reply, 403)
+	require_StructuredError(t, c.readFrame().error, `{"err_code":30014}`)
+	_, err = c.reader.ReadByte()
+	require_Equal(t, err, io.EOF)
+}
+
+func TestAuthCalloutReauthStructuredErrorsReducedLimit(t *testing.T) {
+	f := newReauthTest(t, "TCP")
+	id := f.loginWithConnect(true, `{"user":"carol","verbose":false,"structured_errors":true}`)
+	f.target.requireNoErrors(f.target.command("SUB g.42 a\r\nSUB g.99 b\r\n"))
+	reply := f.request(id)
+	m, req := f.nextCallout(id)
+	user := jwt.NewUserClaims(req.UserNkey)
+	user.Audience, user.Subs = "AUTH", 1
+	f.grant(m, req, id, user)
+	f.checkReply(reply, 502)
+	require_StructuredError(t, f.target.readFrame().error, `{"err_code":30005}`)
+	_, err := f.target.reader.ReadByte()
+	require_Error(t, err, io.EOF)
 }
 
 func TestAuthCalloutReauthRepeatedGrants(t *testing.T) {

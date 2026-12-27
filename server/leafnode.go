@@ -3221,7 +3221,7 @@ func (c *client) processLeafSub(argo []byte) (err error) {
 	// Check if we have a maximum on the number of subscriptions.
 	if c.subsAtLimit() {
 		c.mu.Unlock()
-		c.maxSubsExceeded()
+		c.maxSubsExceeded(nil)
 		return nil
 	}
 

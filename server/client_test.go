@@ -231,6 +231,183 @@ func TestClientCreateAndInfo(t *testing.T) {
 	}
 }
 
+func require_StructuredError(t *testing.T, payload, expected string) {
+	t.Helper()
+	var got, want map[string]any
+	require_NoError(t, json.Unmarshal([]byte(payload), &got))
+	require_NoError(t, json.Unmarshal([]byte(expected), &want))
+	if desc, ok := got["description"]; ok {
+		_, isString := desc.(string)
+		require_True(t, isString)
+		delete(got, "description")
+	}
+	require_Len(t, len(got), len(want))
+	for key, value := range want {
+		require_Equal(t, got[key], value)
+	}
+}
+
+func dialStructuredErrorClient(t *testing.T, s *Server) (net.Conn, *bufio.Reader, uint64) {
+	t.Helper()
+	conn, err := net.Dial("tcp", s.Addr().String())
+	require_NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	require_NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	br := bufio.NewReader(conn)
+	line, err := br.ReadString('\n')
+	require_NoError(t, err)
+	require_True(t, strings.HasPrefix(line, "INFO "))
+	var info struct {
+		CID              uint64 `json:"client_id"`
+		StructuredErrors bool   `json:"structured_errors"`
+	}
+	require_NoError(t, json.Unmarshal([]byte(line[5:]), &info))
+	require_True(t, info.StructuredErrors)
+	return conn, br, info.CID
+}
+
+func TestClientStructuredErrorsStaleConnection(t *testing.T) {
+	opts := DefaultOptions()
+	opts.PingInterval, opts.MaxPingsOut = 100*time.Millisecond, 1
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	conn, br, _ := dialStructuredErrorClient(t, s)
+	_, err := io.WriteString(conn, `CONNECT {"structured_errors":true,"verbose":false}`+"\r\n")
+	require_NoError(t, err)
+	line, err := br.ReadString('\n')
+	require_NoError(t, err)
+	require_Equal(t, line, "PING\r\n")
+	line, err = br.ReadString('\n')
+	require_NoError(t, err)
+	require_True(t, strings.HasPrefix(line, "-ERR {"))
+	require_StructuredError(t, line[len("-ERR "):], `{"err_code":30011}`)
+	_, err = br.ReadByte()
+	require_Error(t, err, io.EOF)
+}
+
+func TestClientStructuredErrors(t *testing.T) {
+	opts := DefaultOptions()
+	opts.MaxSubs, opts.MaxSubTokens, opts.MaxPayload = 1, 3, 32
+	opts.MaxControlLine = 8192
+	opts.MaxConnectLine = 512
+	opts.NoAuthUser = "guest"
+	opts.Users = []*User{{Username: "guest", Permissions: &Permissions{
+		Subscribe: &SubjectPermission{Deny: []string{"blocked"}},
+		Publish:   &SubjectPermission{Deny: []string{"orders"}},
+	}}}
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	require_NoError(t, s.globalAccount().AddMapping("public", "orders"))
+	const (
+		optIn  = `CONNECT {"verbose":false,"structured_errors":true}` + "\r\n"
+		optOut = `CONNECT {"verbose":false,"structured_errors":false}` + "\r\n"
+		denied = `-ERR 'Permissions Violation for Subscription to "blocked"'`
+	)
+	for _, tc := range []struct {
+		name, request, want string
+		closed              bool
+	}{
+		{"omitted", `CONNECT {"verbose":false}` + "\r\nSUB blocked 7", denied, false},
+		{"disabled", optOut + "SUB blocked 7", denied, false},
+		{"late opt in", optOut + optIn + "SUB blocked 7", denied, false},
+		{"late opt out", optIn + optOut + "SUB blocked 7", `{"err_code":30001,"subject":"blocked","sid":"7"}`, false},
+		{"failed login", `CONNECT {"structured_errors":true,"user":"unknown"}`, "-ERR 'Authorization Violation'", true},
+		{"invalid initial protocol", `CONNECT {"structured_errors":true,"protocol":2}`, "-ERR 'invalid client protocol'", true},
+		{"pipelined queue denial", optIn + `SUB blocked work"ers 07`, `{"err_code":30001,"subject":"blocked","queue":"work\"ers","sid":"07"}`, false},
+		{"publish denied", optIn + "PUB orders 2\r\nok", `{"err_code":30003,"subject":"orders"}`, false},
+		{"mapped publish", optIn + "PUB public 2\r\nok", `{"err_code":30003,"subject":"public"}`, false},
+		{"subscription limit", optIn + "SUB orders 7\r\nSUB orders 8", `{"err_code":30004,"subject":"orders","sid":"8"}`, false},
+		{"payload limit", optIn + "PUB foo 33\r\n" + strings.Repeat("a", 33), `{"err_code":30006}`, true},
+		{"token limit", optIn + "SUB a.b.c.d 9", `{"err_code":30007,"subject":"a.b.c.d","sid":"9"}`, false},
+		{"invalid subscription", optIn + "SUB a..b 10", `{"err_code":30008,"subject":"a..b","sid":"10"}`, false},
+		{"invalid publish", optIn + "PUB a..b 2\r\nok", `{"err_code":30009,"subject":"a..b"}`, false},
+		{"reserved reply", optIn + "PUB foo _GR_.REDACTME 2\r\nok", `{"err_code":30010,"subject":"foo"}`, false},
+		{"unknown operation", optIn + "BOGUS", `{"err_code":30018}`, true},
+		{"oversize control line", optIn + "SUB " + strings.Repeat("REDACTME", 1025) + " 1", `{"err_code":30019}`, true},
+		{"oversize connect", optIn + `CONNECT {"name":"` + strings.Repeat("REDACTME", 65) + `"}`, `{"err_code":30019}`, true},
+		{"invalid repeated protocol", optIn + `CONNECT {"protocol":2}`, `{"err_code":30020}`, true},
+		{"missing headers", optIn + `CONNECT {"no_responders":true,"headers":false}`, `{"err_code":30021}`, true},
+		{"invalid UTF-8", optIn + "SUB blocked \xff", "", true},
+		{"oversize escaped SID", optIn + "SUB blocked " + strings.Repeat("\x01", 5600), "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, br, _ := dialStructuredErrorClient(t, s)
+			read := func() string {
+				t.Helper()
+				line, err := br.ReadString('\n')
+				require_NoError(t, err)
+				require_True(t, strings.HasSuffix(line, "\r\n"))
+				return strings.TrimSuffix(line, "\r\n")
+			}
+			request := tc.request + "\r\n"
+			if !tc.closed {
+				request += "PING\r\n"
+			}
+			_, err := io.WriteString(conn, request)
+			require_NoError(t, err)
+			if strings.HasPrefix(tc.want, "{") {
+				line := read()
+				require_True(t, strings.HasPrefix(line, "-ERR {"))
+				require_False(t, strings.Contains(line, "REDACTME"))
+				require_StructuredError(t, line[len("-ERR "):], tc.want)
+			} else if tc.want != "" {
+				require_Equal(t, read(), tc.want)
+			}
+			if tc.closed {
+				_, err = br.ReadByte()
+				require_Error(t, err, io.EOF)
+			} else {
+				require_Equal(t, read(), "PONG")
+			}
+		})
+	}
+}
+
+func TestClientStructuredErrorsConnectionEvents(t *testing.T) {
+	s := RunServer(DefaultOptions())
+	defer s.Shutdown()
+
+	for _, tc := range []struct {
+		name string
+		fire func(*client)
+		code int
+	}{
+		{"server limit", (*client).maxConnExceeded, 30012},
+		{"account limit", (*client).maxAccountConnExceeded, 30013},
+		{"user expired", (*client).authExpired, 30015},
+		{"account expired", (*client).accountAuthExpired, 30016},
+		{"user revoked", (*client).authRevoked, 30017},
+		{"account registration", func(c *client) { c.reportErrRegisterAccount(c.acc, ErrBadAccount) }, 30022},
+		{"unclassified", func(c *client) { c.sendErr("diagnostic") }, 30023},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, br, cid := dialStructuredErrorClient(t, s)
+			_, err := io.WriteString(conn, `CONNECT {"structured_errors":true,"verbose":false}`+"\r\nPING\r\n")
+			require_NoError(t, err)
+			line, err := br.ReadString('\n')
+			require_NoError(t, err)
+			require_Equal(t, line, "PONG\r\n")
+			c := s.getClient(cid)
+			require_NotNil(t, c)
+			tc.fire(c)
+			line, err = br.ReadString('\n')
+			require_NoError(t, err)
+			require_True(t, strings.HasPrefix(line, "-ERR {"))
+			require_StructuredError(t, line[len("-ERR "):], fmt.Sprintf(`{"err_code":%d}`, tc.code))
+		})
+	}
+}
+
+func TestClientStructuredErrorsFrameLimit(t *testing.T) {
+	e := coreError{Code: coreSubDenied, SID: "7", Subject: "orders"}
+	e.SID += strings.Repeat("a", 32768-len(e.frame()))
+	require_Len(t, len(e.frame()), 32768)
+	e.SID += "a"
+	require_True(t, e.frame() == nil)
+}
+
 func TestClientNoResponderSupport(t *testing.T) {
 	opts := defaultServerOptions
 	s := New(&opts)

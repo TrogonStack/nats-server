@@ -1260,7 +1260,7 @@ authErr:
 	return ErrAuthentication
 
 parseErr:
-	c.sendErr("Unknown Protocol Operation")
+	c.sendCoreErr(coreUnknownOperation, "Unknown Protocol Operation")
 	snip := protoSnippet(i, PROTO_SNIPPET_SIZE, buf)
 	err := fmt.Errorf("%s parser ERROR, state=%d, i=%d: proto='%s...'", c.kindString(), c.state, i, snip)
 	return err
@@ -1295,7 +1295,7 @@ func (c *client) overMaxControlLineLimit(arg []byte, mcl int32) error {
 	if int64(len(arg)) > effective {
 		err := NewErrorCtx(ErrMaxControlLine, "State %d, max_control_line %d, Buffer len %d (snip: %s...)",
 			c.state, int(mcl), len(c.argBuf), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
-		c.sendErr(err.Error())
+		c.sendCoreErr(coreMaxControlLine, err.Error())
 		c.closeConnection(MaxControlLineExceeded)
 		return err
 	}
@@ -1316,7 +1316,7 @@ func (c *client) overMaxConnectLineLimit(arg []byte, mcl, mccl int32) error {
 	if int64(len(arg)) > effective {
 		err := NewErrorCtx(ErrMaxControlLine, "State %d, max_connect_line %d, Buffer len %d (snip: %s...)",
 			c.state, effective, len(arg), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
-		c.sendErr(err.Error())
+		c.sendCoreErr(coreMaxControlLine, err.Error())
 		c.closeConnection(MaxControlLineExceeded)
 		return err
 	}

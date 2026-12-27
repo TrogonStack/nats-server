@@ -117,6 +117,7 @@ type Info struct {
 	Headers           bool     `json:"headers"`
 	AuthRequired      bool     `json:"auth_required,omitempty"`
 	JWTRefresh        bool     `json:"jwt_refresh,omitempty"`
+	StructuredErrors  bool     `json:"structured_errors,omitempty"`
 	TLSRequired       bool     `json:"tls_required,omitempty"`
 	TLSVerify         bool     `json:"tls_verify,omitempty"`
 	TLSAvailable      bool     `json:"tls_available,omitempty"`

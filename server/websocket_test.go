@@ -4926,6 +4926,34 @@ func TestWSDecompressLimit(t *testing.T) {
 	}
 }
 
+func TestWSStructuredErrors(t *testing.T) {
+	o := testWSOptions()
+	o.MaxSubs = 1
+	s := RunServer(o)
+	defer s.Shutdown()
+
+	conn, br, infoLine := testWSCreateClientGetInfo(t, false, true, o.Websocket.Host, o.Websocket.Port)
+	defer conn.Close()
+	require_NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	var info map[string]any
+	require_NoError(t, json.Unmarshal(infoLine[len("INFO "):], &info))
+	require_Equal(t, info["structured_errors"], any(true))
+
+	ws := &jwtRefreshWebsocketConn{Conn: conn, reader: br}
+	_, err := ws.Write([]byte("CONNECT {\"verbose\":false,\"structured_errors\":true}\r\nSUB orders workers 7\r\nSUB orders workers 07\r\nPING\r\n"))
+	require_NoError(t, err)
+	r := bufio.NewReader(ws)
+	line, err := r.ReadString('\n')
+	require_NoError(t, err)
+	require_True(t, strings.HasPrefix(line, "-ERR {"))
+	require_True(t, strings.HasSuffix(line, "\r\n"))
+	require_StructuredError(t, line[len("-ERR "):len(line)-2],
+		`{"err_code":30004,"sid":"07","subject":"orders","queue":"workers"}`)
+	line, err = r.ReadString('\n')
+	require_NoError(t, err)
+	require_Equal(t, line, "PONG\r\n")
+}
+
 func TestWSNoAuthUserOverride(t *testing.T) {
 	o := testWSOptions()
 	// WebSocket has its own no_auth_user override pointing at the lower-
